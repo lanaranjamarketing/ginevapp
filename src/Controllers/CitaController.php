@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Config\Database;
 use PDO;
 use Exception;
+use Throwable;
 
 class CitaController {
 
@@ -19,6 +20,9 @@ class CitaController {
             }
             if (!in_array('numero_llegada', $cols, true)) {
                 $pdo->exec("ALTER TABLE gm_citas ADD COLUMN numero_llegada INT DEFAULT 0");
+            }
+            if (!in_array('es_financiado', $cols, true)) {
+                $pdo->exec("ALTER TABLE gm_citas ADD COLUMN es_financiado TINYINT(1) NOT NULL DEFAULT 0");
             }
             if (!in_array('monto_contado_usd', $cols, true)) {
                 $pdo->exec("ALTER TABLE gm_citas ADD COLUMN monto_contado_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00");
@@ -76,9 +80,6 @@ class CitaController {
         } catch (Exception $e) {}
     }
 
-    /**
-     * Obtiene la última tasa BCV registrada en gm_tasa_bcv (fallback 1.0000).
-     */
     private static function obtenerTasaBcvActual(PDO $pdo): float {
         try {
             $stmt = $pdo->query("SELECT tasa_usd FROM gm_tasa_bcv ORDER BY id DESC LIMIT 1");
@@ -90,9 +91,6 @@ class CitaController {
         }
     }
 
-    /**
-     * Obtiene la paleta de colores dinámica configurada por el administrador en gm_configuracion.
-     */
     private static function obtenerPaletaTema(PDO $pdo): array {
         $paleta = [
             'theme_primary'        => '#C2186B',
@@ -120,10 +118,6 @@ class CitaController {
         return $paleta;
     }
 
-    /**
-     * Calcula el tiempo promedio de atención (en minutos) de un médico
-     * a partir de los registros completados en gm_tiempo_atencion.
-     */
     private static function obtenerPromedioAtencionMinutos(PDO $pdo, int $medicoId): float {
         $promedioMin = 15.0;
         if ($medicoId <= 0) {
@@ -148,10 +142,6 @@ class CitaController {
         return $promedioMin;
     }
 
-    /**
-     * Calcula cuántos minutos le restan a la consulta que está actualmente 'en_consulta'
-     * descontando los minutos que ya lleva transcurridos en gm_tiempo_atencion.
-     */
     private static function calcularTiempoRestanteConsultaActualMin(PDO $pdo, int $medicoId, string $fechaCita, float $promedioMin): float {
         if ($medicoId <= 0) {
             return $promedioMin;
@@ -185,10 +175,6 @@ class CitaController {
         return $promedioMin;
     }
 
-    /**
-     * Determina la modalidad ('Orden de Llegada' o 'Hora Programada') de un calendario
-     * para una fecha específica leyendo dias_config.
-     */
     private static function detectarModalidadDia(?string $diasConfigJson, string $fechaCita): string {
         if (!$diasConfigJson) {
             return 'Hora Programada';
@@ -209,8 +195,8 @@ class CitaController {
 
         $diaData = $cfg[$diasEn[$idx]] ?? $cfg[$diasEs[$idx]] ?? null;
         if (is_array($diaData)) {
-            $mod = strtolower(trim((string)($diaData['modalidad'] ?? $diaData['tipo'] ?? '')));
-            if ($mod === 'orden_llegada' || $mod === 'orden de llegada' || $mod === 'orden') {
+            $mod = strtolower(trim((string)($diaData['modalidad'] ?? $diaData['tipo'] ?? $diaData['tipo_atencion'] ?? '')));
+            if (strpos($mod, 'orden') !== false || strpos($mod, 'llegada') !== false) {
                 return 'Orden de Llegada';
             }
         }
@@ -218,9 +204,6 @@ class CitaController {
         return 'Hora Programada';
     }
 
-    /**
-     * Desglosa los servicios seleccionados en una cita y obtiene su precio real en gm_servicios.
-     */
     private static function resolverServiciosCita(PDO $pdo, int $medicoId, string $procedimiento, $serviciosInput = null, $serviciosIdsInput = null): array {
         $itemsNombres = [];
 
@@ -361,9 +344,9 @@ class CitaController {
                     continue;
                 }
                 $nombre = trim((string)($item['nombre_servicio'] ?? $item['nombre'] ?? 'Servicio'));
-                $precio = round((float)($item['precio'] ?? $item['precio_usd'] ?? 0.0), 2);
+                $precio = round((float)($item['total_usd'] ?? $item['precio'] ?? $item['precio_usd'] ?? 0.0), 2);
                 $esFin  = !empty($item['financiado']) || strtolower((string)($item['modalidad_pago'] ?? '')) === 'financiado';
-                $cuotas = max(0, (int)($item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 0));
+                $cuotas = max(0, (int)($item['cuotas'] ?? $item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 0));
 
                 if ($esFin && $precio > 0) {
                     $cuotasEfectivas = $cuotas > 0 ? $cuotas : 1;
@@ -414,10 +397,10 @@ class CitaController {
         ];
     }
 
-    /**
-     * Verifica si una cita tiene financiamiento asociado (en gm_citas o en gm_cuentas_por_cobrar).
-     */
     private static function citaTieneFinanciamiento(PDO $pdo, array $citaRow): bool {
+        if ((int)($citaRow['es_financiado'] ?? 0) === 1) {
+            return true;
+        }
         if ((float)($citaRow['monto_financiado_usd'] ?? 0) > 0.009) {
             return true;
         }
@@ -518,6 +501,17 @@ class CitaController {
                   )
             ");
 
+            $stmtCuotasCita = null;
+            try {
+                $stmtCuotasCita = $pdo->prepare("
+                    SELECT q.id, q.numero_cuota, q.total_cuotas, q.fecha_vencimiento, q.monto_usd, q.monto_pagado_usd, q.estado
+                    FROM gm_cuentas_por_cobrar_cuotas q
+                    INNER JOIN gm_cuentas_por_cobrar cxc ON q.cuenta_id = cxc.id
+                    WHERE cxc.cita_id = :cid
+                    ORDER BY q.numero_cuota ASC
+                ");
+            } catch (Throwable $_) {}
+
             foreach ($citas as &$cita) {
                 $medId = (int)$cita['medico_id'];
                 $fechaCita = (string)$cita['fecha_cita'];
@@ -580,7 +574,18 @@ class CitaController {
                     $tiempoEstimadoMin = (int)round($tiempoConsultaActualMin + ($enEsperaDelante * $promMin));
                 }
 
-                $esFinanciada                  = ((float)($cita['monto_financiado_usd'] ?? 0) > 0.009) || ((int)($cita['cuotas_semanales'] ?? 0) > 0);
+                $esFinanciada = ((int)($cita['es_financiado'] ?? 0) === 1)
+                    || ((float)($cita['monto_financiado_usd'] ?? 0) > 0.009)
+                    || ((int)($cita['cuotas_semanales'] ?? 0) > 0);
+
+                $cuotasDetalle = [];
+                if ($esFinanciada && $stmtCuotasCita !== null) {
+                    try {
+                        $stmtCuotasCita->execute([':cid' => (int)$cita['id']]);
+                        $cuotasDetalle = $stmtCuotasCita->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                    } catch (Throwable $_) {}
+                }
+
                 $montoFormateado               = number_format($montoGuardado, 2, '.', '');
                 $cita['servicios']             = $resServicios['servicios'];
                 $cita['total_usd']             = $montoFormateado;
@@ -589,7 +594,10 @@ class CitaController {
                 $cita['monto_contado_usd']     = number_format((float)($cita['monto_contado_usd'] ?? $montoGuardado), 2, '.', '');
                 $cita['monto_financiado_usd']  = number_format((float)($cita['monto_financiado_usd'] ?? 0), 2, '.', '');
                 $cita['cuotas_semanales']      = (int)($cita['cuotas_semanales'] ?? 0);
+                $cita['es_financiado']         = $esFinanciada ? 1 : 0;
                 $cita['es_financiada']         = $esFinanciada ? 1 : 0;
+                $cita['tiene_financiamiento']  = $esFinanciada;
+                $cita['cuotas']                = $cuotasDetalle;
                 $cita['permite_cancelar']      = !$esFinanciada;
                 $cita['permite_reprogramar']   = true;
                 $cita['numero_llegada']        = (int)($cita['numero_llegada'] ?? 0);
@@ -614,12 +622,13 @@ class CitaController {
 
     /**
      * POST /api/citas
-     * Reglas de financiamiento unificadas:
+     * Reglas de financiamiento unificadas con BioLink:
      *  - Cuota #1: se paga el mismo día que se agenda la cita.
      *  - Cuotas intermedias: cada semana desde la creación.
      *  - Última cuota: se paga el día de asistencia a la consulta ($fechaCitaNorm).
      */
     public static function crear($input) {
+        $pdo = null;
         try {
             $requeridos = ['calendario_id', 'paciente_id', 'medico_id', 'fecha_cita', 'hora_cita'];
             foreach ($requeridos as $campo) {
@@ -631,6 +640,7 @@ class CitaController {
             }
 
             $pdo = Database::conectar();
+            // Ejecutar DDL ANTES de beginTransaction() para evitar commit implícito de MySQL
             self::asegurarEsquemaCola($pdo);
 
             $medicoId   = (int)$input['medico_id'];
@@ -645,7 +655,7 @@ class CitaController {
             }
             $fechaCitaNorm = date('Y-m-d', $tsFechaCita);
 
-            $calStmt = $pdo->prepare("SELECT cupos_por_bloque, default_status, dias_config FROM gm_calendarios WHERE id = :id LIMIT 1");
+            $calStmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE id = :id LIMIT 1");
             $calStmt->execute([':id' => (int)$input['calendario_id']]);
             $cal = $calStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -655,9 +665,20 @@ class CitaController {
                 return;
             }
 
-            $tipoCitaDetectado = !empty($input['tipo_cita'])
-                ? trim((string)$input['tipo_cita'])
-                : self::detectarModalidadDia($cal['dias_config'] ?? null, $fechaCitaNorm);
+            // Detectar modalidad (Orden de Llegada vs Hora Programada) desde tipo_cita, modalidad o configuración del calendario
+            $modInput = strtolower(trim((string)($input['tipo_cita'] ?? $input['modalidad'] ?? '')));
+            $modCal   = strtolower(trim((string)($cal['modalidad'] ?? $cal['tipo_atencion'] ?? $cal['tipo_cita'] ?? '')));
+
+            if (
+                strpos($modInput, 'orden') !== false ||
+                strpos($modInput, 'llegada') !== false ||
+                strpos($modCal, 'orden') !== false ||
+                strpos($modCal, 'llegada') !== false
+            ) {
+                $tipoCitaDetectado = 'Orden de Llegada';
+            } else {
+                $tipoCitaDetectado = self::detectarModalidadDia($cal['dias_config'] ?? null, $fechaCitaNorm);
+            }
 
             $esOrdenLlegada  = (stripos($tipoCitaDetectado, 'orden') !== false);
             $horaNormalizada = strlen($input['hora_cita']) === 5 ? $input['hora_cita'] . ':00' : $input['hora_cita'];
@@ -708,8 +729,9 @@ class CitaController {
             $cuotasSemanales = (int)$finData['cuotas_semanales'];
             $montoFinanciado = (float)$finData['monto_financiado_usd'];
             $montoContado    = (float)$finData['monto_contado_usd'];
+            $esFinanciadoFlag = ($montoFinanciado > 0) ? 1 : 0;
 
-            // Cuota 1 = hoy (día 0), las intermedias cada semana, y la última (N) el día de la consulta
+            // Cuota 1 = hoy (día 0), intermedias cada semana, y la última (N) el día de la consulta
             $hoyStr = date('Y-m-d');
             $fechaMinimaStr = $hoyStr;
             if ($montoFinanciado > 0 && $cuotasSemanales > 1) {
@@ -742,7 +764,10 @@ class CitaController {
                     ':fecha' => $fechaCitaNorm
                 ]);
                 $ocupados    = (int)$ocupStmt->fetchColumn();
-                $limiteCupos = max(1, (int)$cal['cupos_por_bloque']);
+                $limiteCupos = max(
+                    1,
+                    (int)($cal['cupos_por_dia'] ?? $cal['cupos_dia'] ?? $cal['cupos_por_bloque'] ?? 1)
+                );
 
                 if ($ocupados >= $limiteCupos) {
                     http_response_code(409);
@@ -765,7 +790,7 @@ class CitaController {
                 ]);
                 $ocupados = (int)$ocupStmt->fetchColumn();
 
-                if ($ocupados >= (int)$cal['cupos_por_bloque']) {
+                if ($ocupados >= max(1, (int)($cal['cupos_por_bloque'] ?? 1))) {
                     http_response_code(409);
                     echo json_encode(["status" => "error", "mensaje" => "Este bloque horario ya alcanzó el límite máximo de cupos disponibles."], JSON_UNESCAPED_UNICODE);
                     return;
@@ -782,9 +807,9 @@ class CitaController {
             $pdo->beginTransaction();
 
             $sql = "INSERT INTO gm_citas 
-                    (calendario_id, paciente_id, medico_id, fecha_cita, hora_cita, procedimiento, total_usd, monto_contado_usd, monto_financiado_usd, cuotas_semanales, estado_cita, tipo_cita, numero_llegada)
+                    (calendario_id, paciente_id, medico_id, fecha_cita, hora_cita, procedimiento, total_usd, es_financiado, monto_contado_usd, monto_financiado_usd, cuotas_semanales, estado_cita, tipo_cita, numero_llegada)
                     VALUES 
-                    (:cal, :pac, :med, :fecha, :hora, :proc, :total, :contado, :financiado, :cuotas, :estado, :tipo, :turno)";
+                    (:cal, :pac, :med, :fecha, :hora, :proc, :total, :es_fin, :contado, :financiado, :cuotas, :estado, :tipo, :turno)";
             $stmt = $pdo->prepare($sql);
             $stmt->execute([
                 ':cal'        => (int)$input['calendario_id'],
@@ -794,6 +819,7 @@ class CitaController {
                 ':hora'       => $horaNormalizada,
                 ':proc'       => $procedimiento,
                 ':total'      => $totalUsd,
+                ':es_fin'     => $esFinanciadoFlag,
                 ':contado'    => $montoContado,
                 ':financiado' => $montoFinanciado,
                 ':cuotas'     => $cuotasSemanales,
@@ -803,94 +829,120 @@ class CitaController {
             ]);
 
             $citaId = (int)$pdo->lastInsertId();
-            $cxcId = null;
+            $cxcIds = [];
             $finanzaId = null;
             $primeraCuotaUsd = 0.00;
 
             if ($montoFinanciado > 0 && $cuotasSemanales > 0) {
-                $primeraCuotaUsd = round($montoFinanciado / $cuotasSemanales, 2);
                 $fechaCredito = !empty($input['fecha_credito'])
                     ? date('Y-m-d', strtotime((string)$input['fecha_credito']))
                     : date('Y-m-d');
-
-                $nombresFin = [];
-                $servicioPrincipalId = null;
-                foreach ($finData['items_financiados'] as $itF) {
-                    $nombresFin[] = $itF['nombre_servicio'] . ' (' . (int)$itF['cuotas_semanales'] . ' sem)';
-                    if ($servicioPrincipalId === null && !empty($itF['servicio_id'])) {
-                        $servicioPrincipalId = (int)$itF['servicio_id'];
-                    }
-                }
-                $descCxc = !empty($nombresFin)
-                    ? implode(', ', $nombresFin) . ' — Cita #' . $citaId
-                    : $procedimiento . ' — Cita #' . $citaId;
-
-                if (class_exists(CuentasPorCobrarController::class)) {
-                    $cxcId = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
-                        'titular_id'        => $medicoId,
-                        'deudor_id'         => $pacienteId,
-                        'cita_id'           => $citaId,
-                        'servicio_id'       => $servicioPrincipalId,
-                        'origen'            => 'portal',
-                        'descripcion'       => $descCxc,
-                        'fecha_credito'     => $fechaCredito,
-                        'fecha_cita'        => $fechaCitaNorm,
-                        'cantidad_cuotas'   => $cuotasSemanales,
-                        'frecuencia_cuotas' => 'semanal',
-                        'debe_usd'          => $montoFinanciado,
-                        'haber_usd'         => 0.00,
-                    ]);
-                }
-
-                // Asentar 1ra cuota semanal en el 'debe' de gm_finanzas
                 $tasaBcv = self::obtenerTasaBcvActual($pdo);
-                $debeBs = round($primeraCuotaUsd * $tasaBcv, 2);
 
-                $saldoPrevStmt = $pdo->prepare("
-                    SELECT COALESCE(saldo, 0) AS saldo_usd, COALESCE(saldo_bs, 0) AS saldo_bs
-                    FROM gm_finanzas
-                    WHERE medico_id = :med
-                    ORDER BY id DESC
-                    LIMIT 1
-                ");
-                $saldoPrevStmt->execute([':med' => $medicoId]);
-                $prevRow = $saldoPrevStmt->fetch(PDO::FETCH_ASSOC);
-                $saldoPrevUsd = (float)($prevRow['saldo_usd'] ?? 0);
-                $saldoPrevBs  = (float)($prevRow['saldo_bs'] ?? 0);
+                $planes = !empty($finData['items_financiados'])
+                    ? $finData['items_financiados']
+                    : [[
+                        'servicio_id'      => null,
+                        'nombre_servicio'  => $procedimiento,
+                        'precio_usd'       => $montoFinanciado,
+                        'cuotas_semanales' => $cuotasSemanales,
+                    ]];
 
-                $nuevoSaldoUsd = round($saldoPrevUsd + $primeraCuotaUsd, 2);
-                $nuevoSaldoBs  = round($saldoPrevBs + $debeBs, 2);
+                foreach ($planes as $plan) {
+                    $numCuotasPlan  = max(1, (int)$plan['cuotas_semanales']);
+                    $montoPlanUsd   = (float)$plan['precio_usd'];
+                    $nomSrvPlan     = (string)$plan['nombre_servicio'];
+                    $cuota1PlanUsd  = round($montoPlanUsd / $numCuotasPlan, 2);
+                    $primeraCuotaUsd = round($primeraCuotaUsd + $cuota1PlanUsd, 2);
 
-                $conceptoCuota = "1ra cuota semanal (1/{$cuotasSemanales}) financiamiento - {$procedimiento} (Cita #{$citaId})";
+                    $descCxc = "{$nomSrvPlan} ({$numCuotasPlan} cuotas) — Cita #{$citaId}";
 
-                $insFin = $pdo->prepare("
-                    INSERT INTO gm_finanzas
-                        (medico_id, paciente_id, cita_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
-                    VALUES
-                        (:med, :pac, :cid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
-                ");
-                $insFin->execute([
-                    ':med'      => $medicoId,
-                    ':pac'      => $pacienteId,
-                    ':cid'      => $citaId,
-                    ':concepto' => $conceptoCuota,
-                    ':debe'     => $primeraCuotaUsd,
-                    ':saldo'    => $nuevoSaldoUsd,
-                    ':debe_bs'  => $debeBs,
-                    ':saldo_bs' => $nuevoSaldoBs,
-                    ':tasa'     => $tasaBcv,
-                ]);
-                $finanzaId = (int)$pdo->lastInsertId();
+                    if (class_exists(CuentasPorCobrarController::class)) {
+                        $cxcIdItem = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
+                            'titular_id'        => $medicoId,
+                            'deudor_id'         => $pacienteId,
+                            'cita_id'           => $citaId,
+                            'servicio_id'       => $plan['servicio_id'] ?? null,
+                            'origen'            => 'portal',
+                            'descripcion'       => $descCxc,
+                            'fecha_credito'     => $fechaCredito,
+                            'fecha_cita'        => $fechaCitaNorm,
+                            'cantidad_cuotas'   => $numCuotasPlan,
+                            'frecuencia_cuotas' => 'semanal',
+                            'debe_usd'          => $montoPlanUsd,
+                            'haber_usd'         => 0.00,
+                        ]);
+                        if ($cxcIdItem > 0) {
+                            $cxcIds[] = $cxcIdItem;
+                        }
+                    }
+
+                    // Asentar 1ra cuota en el 'debe' de gm_finanzas
+                    $debeBs = round($cuota1PlanUsd * $tasaBcv, 2);
+                    $saldoPrevStmt = $pdo->prepare("
+                        SELECT COALESCE(saldo, 0) AS saldo_usd, COALESCE(saldo_bs, 0) AS saldo_bs
+                        FROM gm_finanzas
+                        WHERE medico_id = :med
+                        ORDER BY id DESC
+                        LIMIT 1
+                    ");
+                    $saldoPrevStmt->execute([':med' => $medicoId]);
+                    $prevRow = $saldoPrevStmt->fetch(PDO::FETCH_ASSOC);
+                    $saldoPrevUsd = (float)($prevRow['saldo_usd'] ?? 0);
+                    $saldoPrevBs  = (float)($prevRow['saldo_bs'] ?? 0);
+
+                    $nuevoSaldoUsd = round($saldoPrevUsd + $cuota1PlanUsd, 2);
+                    $nuevoSaldoBs  = round($saldoPrevBs + $debeBs, 2);
+
+                    $conceptoCuota = "1ra cuota semanal (1/{$numCuotasPlan}) financiamiento Portal - {$nomSrvPlan} (Cita #{$citaId})";
+
+                    $insFin = $pdo->prepare("
+                        INSERT INTO gm_finanzas
+                            (medico_id, paciente_id, cita_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
+                        VALUES
+                            (:med, :pac, :cid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
+                    ");
+                    $insFin->execute([
+                        ':med'      => $medicoId,
+                        ':pac'      => $pacienteId,
+                        ':cid'      => $citaId,
+                        ':concepto' => $conceptoCuota,
+                        ':debe'     => $cuota1PlanUsd,
+                        ':saldo'    => $nuevoSaldoUsd,
+                        ':debe_bs'  => $debeBs,
+                        ':saldo_bs' => $nuevoSaldoBs,
+                        ':tasa'     => $tasaBcv,
+                    ]);
+                    $finanzaId = (int)$pdo->lastInsertId();
+                }
             }
 
-            $pdo->commit();
+            if ($pdo->inTransaction()) {
+                $pdo->commit();
+            }
+
+            $cuotasGeneradas = [];
+            if (!empty($cxcIds)) {
+                try {
+                    $phCxc = implode(',', array_fill(0, count($cxcIds), '?'));
+                    $stmtCuotas = $pdo->prepare("
+                        SELECT numero_cuota, total_cuotas, fecha_vencimiento, monto_usd, estado
+                        FROM gm_cuentas_por_cobrar_cuotas
+                        WHERE cuenta_id IN ($phCxc)
+                        ORDER BY numero_cuota ASC
+                    ");
+                    $stmtCuotas->execute($cxcIds);
+                    $cuotasGeneradas = $stmtCuotas->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                } catch (Throwable $_) {}
+            }
 
             http_response_code(201);
             echo json_encode([
                 "status"               => "success",
                 "mensaje"              => "Cita médica agendada correctamente.",
                 "cita_id"              => $citaId,
-                "cxc_id"               => $cxcId,
+                "cxc_id"               => !empty($cxcIds) ? $cxcIds[0] : null,
+                "cxc_ids"              => $cxcIds,
                 "finanza_id"           => $finanzaId,
                 "tipo_cita"            => $tipoCitaDetectado,
                 "numero_llegada"       => $numeroLlegada,
@@ -900,11 +952,14 @@ class CitaController {
                 "cuotas_semanales"     => $cuotasSemanales,
                 "primera_cuota_usd"    => number_format($primeraCuotaUsd, 2, '.', ''),
                 "fecha_minima_cita"    => $fechaMinimaStr,
+                "es_financiado"        => $esFinanciadoFlag,
+                "tiene_financiamiento" => $esFinanciadoFlag === 1,
+                "cuotas"               => $cuotasGeneradas,
                 "permite_cancelar"     => !($montoFinanciado > 0)
             ], JSON_UNESCAPED_UNICODE);
 
-        } catch (Exception $e) {
-            if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        } catch (Throwable $e) {
+            if ($pdo instanceof PDO && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             http_response_code(500);
@@ -988,9 +1043,11 @@ class CitaController {
                 // Si es financiada, validar que la nueva fecha no sea anterior al vencimiento de las cuotas previas
                 if ($esFinanciada) {
                     $cuotasFin = max(1, (int)($citaActual['cuotas_semanales'] ?? 1));
-                    $fechaCreacionCita = !empty($citaActual['created_at'])
-                        ? date('Y-m-d', strtotime((string)$citaActual['created_at']))
-                        : date('Y-m-d');
+                    $fechaCreacionCita = !empty($citaActual['fecha_creacion'])
+                        ? date('Y-m-d', strtotime((string)$citaActual['fecha_creacion']))
+                        : (!empty($citaActual['created_at'])
+                            ? date('Y-m-d', strtotime((string)$citaActual['created_at']))
+                            : date('Y-m-d'));
                     if ($cuotasFin > 1) {
                         $diasMin = ($cuotasFin - 1) * 7;
                         $minReprog = date('Y-m-d', strtotime($fechaCreacionCita . " +{$diasMin} days"));
@@ -1073,9 +1130,6 @@ class CitaController {
         }
     }
 
-    /**
-     * Inicia el registro de tiempo en gm_tiempo_atencion
-     */
     public static function registrarInicioTiempoAtencion(PDO $pdo, int $citaId, int $medicoId, int $pacienteId = 0): void {
         self::asegurarEsquemaCola($pdo);
         if ($citaId <= 0) {
@@ -1107,9 +1161,6 @@ class CitaController {
         }
     }
 
-    /**
-     * Detiene el cronómetro en gm_tiempo_atencion y guarda la duración en segundos
-     */
     public static function finalizarTiempoAtencion(PDO $pdo, int $citaId): void {
         self::asegurarEsquemaCola($pdo);
         if ($citaId <= 0) {
@@ -1136,9 +1187,6 @@ class CitaController {
         }
     }
 
-    /**
-     * Lógica compartida de check-in en sala de espera por paciente_id o cédula
-     */
     private static function ejecutarCheckIn(PDO $pdo, int $medicoId, int $pacienteId = 0, string $cedula = ''): array {
         self::asegurarEsquemaCola($pdo);
         $hoy = date('Y-m-d');
@@ -1241,9 +1289,6 @@ class CitaController {
         ];
     }
 
-    /**
-     * POST /api/citas/check-in-qr
-     */
     public static function checkInQr($input) {
         try {
             $medicoId   = (int)($input['medico_id'] ?? 0);
@@ -1271,9 +1316,6 @@ class CitaController {
         }
     }
 
-    /**
-     * GET /marcar-llegada?medico_id=X o ?wpgm_marcar_llegada=1&medico_id=X
-     */
     public static function renderizarCheckInWeb() {
         header("Content-Type: text/html; charset=utf-8");
         $medicoId   = (int)($_GET['medico_id'] ?? $_GET['med'] ?? 0);
@@ -1472,9 +1514,6 @@ class CitaController {
         exit;
     }
 
-    /**
-     * POST /api/citas/iniciar-atencion
-     */
     public static function iniciarAtencion($input) {
         try {
             $citaId     = (int)($input['cita_id'] ?? 0);
@@ -1506,9 +1545,6 @@ class CitaController {
         }
     }
 
-    /**
-     * GET /api/marketplace/medicos
-     */
     public static function listarMarketplace() {
         try {
             $pdo = Database::conectar();
