@@ -47,54 +47,9 @@ class CitaController {
             ");
         } catch (Exception $e) {}
 
-        try {
-            $pdo->exec("
-                CREATE TABLE IF NOT EXISTS gm_cuentas_por_cobrar (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    medico_id INT NOT NULL,
-                    paciente_id INT NOT NULL,
-                    cita_id INT NULL,
-                    fecha DATE NULL,
-                    fecha_credito DATE NULL,
-                    fecha_vencimiento DATE NULL,
-                    descripcion VARCHAR(500) NOT NULL DEFAULT '',
-                    cantidad_cuotas INT NOT NULL DEFAULT 1,
-                    cuotas_semanales INT NOT NULL DEFAULT 1,
-                    monto_cuota_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    debe DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    debe_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    haber DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    haber_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    saldo DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    saldo_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    estado VARCHAR(30) NOT NULL DEFAULT 'pendiente',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_cxc_medico_pac (medico_id, paciente_id),
-                    INDEX idx_cxc_cita (cita_id)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            ");
-
-            // Asegurar compatibilidad de columnas si la tabla ya existía con otro esquema
-            $colsCxc = $pdo->query("SHOW COLUMNS FROM gm_cuentas_por_cobrar")->fetchAll(PDO::FETCH_COLUMN);
-            $alterCxc = [
-                'fecha'            => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN fecha DATE NULL AFTER cita_id",
-                'fecha_credito'    => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN fecha_credito DATE NULL AFTER fecha",
-                'cantidad_cuotas'  => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN cantidad_cuotas INT NOT NULL DEFAULT 1",
-                'cuotas_semanales' => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN cuotas_semanales INT NOT NULL DEFAULT 1",
-                'monto_cuota_usd'  => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN monto_cuota_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'debe'             => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN debe DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'debe_usd'         => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN debe_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'haber'            => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN haber DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'haber_usd'        => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN haber_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'saldo'            => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN saldo DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-                'saldo_usd'        => "ALTER TABLE gm_cuentas_por_cobrar ADD COLUMN saldo_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            ];
-            foreach ($alterCxc as $col => $sqlAlter) {
-                if (!in_array($col, $colsCxc, true)) {
-                    $pdo->exec($sqlAlter);
-                }
-            }
-        } catch (Exception $e) {}
+        if (class_exists(FinanzaServicioController::class)) {
+            FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
+        }
 
         try {
             $pdo->exec("
@@ -419,6 +374,7 @@ class CitaController {
                     $montoCuota = round($precio / $cuotasEfectivas, 2);
                     $montoFinanciado = round($montoFinanciado + $precio, 2);
                     $itemsFinanciados[] = [
+                        'servicio_id'      => !empty($item['servicio_id']) ? (int)$item['servicio_id'] : (!empty($item['id']) ? (int)$item['id'] : null),
                         'nombre_servicio'  => $nombre,
                         'precio_usd'       => $precio,
                         'cuotas_semanales' => $cuotasEfectivas,
@@ -436,6 +392,7 @@ class CitaController {
             $montoContado = round(max(0.0, $totalCitaUsd - $montoFinanciado), 2);
             if ($montoFinanciado > 0) {
                 $itemsFinanciados[] = [
+                    'servicio_id'      => !empty($serviciosResueltos['servicios'][0]['id']) ? (int)$serviciosResueltos['servicios'][0]['id'] : null,
                     'nombre_servicio'  => trim((string)($input['procedimiento'] ?? 'Servicio Financiado')),
                     'precio_usd'       => $montoFinanciado,
                     'cuotas_semanales' => $cuotasInput,
@@ -633,7 +590,7 @@ class CitaController {
      * POST /api/citas
      * Agenda una nueva cita detectando automáticamente si el día es por Orden de Llegada,
      * validando la fecha mínima según cuotas semanales financiadas y registrando en
-     * gm_cuentas_por_cobrar + primera cuota en el 'debe' de gm_finanzas.
+     * gm_cuentas_por_cobrar (Cabecera) + gm_cuentas_por_cobrar_cuotas (Detalle) + primera cuota en 'debe' de gm_finanzas.
      */
     public static function crear($input) {
         try {
@@ -822,49 +779,40 @@ class CitaController {
             $finanzaId = null;
             $primeraCuotaUsd = 0.00;
 
-            // Si hay monto financiado, registrar en gm_cuentas_por_cobrar (columnas unificadas) y asentar la 1ra cuota en 'debe' de gm_finanzas
+            // Si hay monto financiado, crear Cabecera + Detalle de cuotas y asentar la 1ra cuota en 'debe' de gm_finanzas
             if ($montoFinanciado > 0 && $cuotasSemanales > 0) {
                 $primeraCuotaUsd = round($montoFinanciado / $cuotasSemanales, 2);
                 $fechaCredito = !empty($input['fecha_credito'])
                     ? date('Y-m-d', strtotime((string)$input['fecha_credito']))
                     : date('Y-m-d');
-                $fechaVencimiento = date('Y-m-d', strtotime($fechaCredito . ' +' . ($cuotasSemanales * 7) . ' days'));
 
                 $nombresFin = [];
+                $servicioPrincipalId = null;
                 foreach ($finData['items_financiados'] as $itF) {
                     $nombresFin[] = $itF['nombre_servicio'] . ' (' . (int)$itF['cuotas_semanales'] . ' sem)';
+                    if ($servicioPrincipalId === null && !empty($itF['servicio_id'])) {
+                        $servicioPrincipalId = (int)$itF['servicio_id'];
+                    }
                 }
                 $descCxc = !empty($nombresFin)
                     ? implode(', ', $nombresFin) . ' — Cita #' . $citaId
                     : $procedimiento . ' — Cita #' . $citaId;
 
-                $insCxc = $pdo->prepare("
-                    INSERT INTO gm_cuentas_por_cobrar
-                        (medico_id, paciente_id, cita_id, fecha, fecha_credito, fecha_vencimiento, descripcion,
-                         cantidad_cuotas, cuotas_semanales, monto_cuota_usd,
-                         debe, debe_usd, haber, haber_usd, saldo, saldo_usd, estado)
-                    VALUES
-                        (:med, :pac, :cid, :fcred1, :fcred2, :fvenc, :desc,
-                         :cuotas1, :cuotas2, :cuota_usd,
-                         :debe1, :debe2, 0.00, 0.00, :saldo1, :saldo2, 'pendiente')
-                ");
-                $insCxc->execute([
-                    ':med'       => $medicoId,
-                    ':pac'       => $pacienteId,
-                    ':cid'       => $citaId,
-                    ':fcred1'    => $fechaCredito,
-                    ':fcred2'    => $fechaCredito,
-                    ':fvenc'     => $fechaVencimiento,
-                    ':desc'      => $descCxc,
-                    ':cuotas1'   => $cuotasSemanales,
-                    ':cuotas2'   => $cuotasSemanales,
-                    ':cuota_usd' => $primeraCuotaUsd,
-                    ':debe1'     => $montoFinanciado,
-                    ':debe2'     => $montoFinanciado,
-                    ':saldo1'    => $montoFinanciado,
-                    ':saldo2'    => $montoFinanciado,
-                ]);
-                $cxcId = (int)$pdo->lastInsertId();
+                if (class_exists(CuentasPorCobrarController::class)) {
+                    $cxcId = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
+                        'titular_id'        => $medicoId,
+                        'deudor_id'         => $pacienteId,
+                        'cita_id'           => $citaId,
+                        'servicio_id'       => $servicioPrincipalId,
+                        'origen'            => 'portal',
+                        'descripcion'       => $descCxc,
+                        'fecha_credito'     => $fechaCredito,
+                        'cantidad_cuotas'   => $cuotasSemanales,
+                        'frecuencia_cuotas' => 'semanal',
+                        'debe_usd'          => $montoFinanciado,
+                        'haber_usd'         => 0.00,
+                    ]);
+                }
 
                 // Asentar 1ra cuota semanal en el 'debe' de gm_finanzas
                 $tasaBcv = self::obtenerTasaBcvActual($pdo);

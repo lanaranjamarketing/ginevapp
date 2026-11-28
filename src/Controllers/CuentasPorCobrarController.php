@@ -13,17 +13,24 @@ class CuentasPorCobrarController {
         return $scheme . '://' . $host;
     }
 
+    public static function intervaloDiasFrecuencia(string $frecuencia): int {
+        $f = mb_strtolower(trim($frecuencia), 'UTF-8');
+        if (strpos($f, 'quincen') !== false || strpos($f, 'biweek') !== false) return 15;
+        if (strpos($f, 'mensual') !== false || strpos($f, 'mes') !== false || strpos($f, 'month') !== false) return 30;
+        if (strpos($f, 'diari') !== false || strpos($f, 'day') !== false) return 1;
+        return 7;
+    }
+
     /**
-     * Lee los métodos de cobro configurados por el especialista:
-     * 1) Prioriza gm_medico_meta (meta_key = 'metodos_cobro'), donde se guardan desde Ajustes del Médico.
+     * Lee los métodos de cobro configurados por el titular:
+     * 1) Prioriza gm_medico_meta (meta_key = 'metodos_cobro').
      * 2) Respalda con gm_usuarios_extendidos.metodos_cobro si existiera.
      */
-    public static function obtenerMetodosCobroMedico(PDO $pdo, int $medicoId): array {
-        if ($medicoId <= 0) {
+    public static function obtenerMetodosCobroMedico(PDO $pdo, int $titularId): array {
+        if ($titularId <= 0) {
             return [];
         }
 
-        // 1. Buscar en gm_medico_meta (fuente principal)
         try {
             $stmtMeta = $pdo->prepare("
                 SELECT meta_value
@@ -32,7 +39,7 @@ class CuentasPorCobrarController {
                 ORDER BY id DESC
                 LIMIT 1
             ");
-            $stmtMeta->execute([':med' => $medicoId]);
+            $stmtMeta->execute([':med' => $titularId]);
             $rawMeta = $stmtMeta->fetchColumn();
             if (!empty($rawMeta)) {
                 $decoded = json_decode((string)$rawMeta, true);
@@ -41,10 +48,9 @@ class CuentasPorCobrarController {
                 }
             }
         } catch (Exception $e) {
-            // Continuar al fallback si la tabla no existe en algún entorno
+            // Continuar al fallback
         }
 
-        // 2. Fallback: buscar en gm_usuarios_extendidos
         try {
             $stmtExt = $pdo->prepare("
                 SELECT metodos_cobro
@@ -52,7 +58,7 @@ class CuentasPorCobrarController {
                 WHERE user_id = :med
                 LIMIT 1
             ");
-            $stmtExt->execute([':med' => $medicoId]);
+            $stmtExt->execute([':med' => $titularId]);
             $rawExt = $stmtExt->fetchColumn();
             if (!empty($rawExt)) {
                 $decoded = json_decode((string)$rawExt, true);
@@ -67,20 +73,261 @@ class CuentasPorCobrarController {
         return [];
     }
 
-    public static function construirCronogramaSemanal(array $cuenta, array $reportesCuenta): array {
-        $totalCuotas = max(1, (int)($cuenta['cantidad_cuotas'] ?? $cuenta['cuotas_semanales'] ?? 1));
-        $debeUsd     = max((float)($cuenta['debe'] ?? 0), (float)($cuenta['debe_usd'] ?? 0));
-        $haberUsd    = max((float)($cuenta['haber'] ?? 0), (float)($cuenta['haber_usd'] ?? 0));
-        $tasaBcv     = (float)($cuenta['tasa_bcv'] ?? 1.0) > 0 ? (float)$cuenta['tasa_bcv'] : 1.0;
+    /**
+     * Crea una cuenta por cobrar en cabecera (gm_cuentas_por_cobrar) junto con
+     * sus cuotas individuales en detalle (gm_cuentas_por_cobrar_cuotas).
+     * Reutilizable desde CitaController, BiolinkController o creación manual.
+     */
+    public static function crearCuentaPorCobrarConCuotas(PDO $pdo, array $datos): int {
+        $titularId    = (int)($datos['titular_id'] ?? $datos['medico_id'] ?? 0);
+        $deudorId     = (int)($datos['deudor_id'] ?? $datos['paciente_id'] ?? 0);
+        $citaId       = !empty($datos['cita_id']) ? (int)$datos['cita_id'] : null;
+        $servicioId   = !empty($datos['servicio_id']) ? (int)$datos['servicio_id'] : null;
+        $origen       = trim((string)($datos['origen'] ?? 'portal')) ?: 'portal';
+        $descripcion  = trim((string)($datos['descripcion'] ?? 'Servicio financiado'));
+        $fechaCredito = !empty($datos['fecha_credito']) ? substr(trim((string)$datos['fecha_credito']), 0, 10) : date('Y-m-d');
+        $numCuotas    = max(1, (int)($datos['cantidad_cuotas'] ?? 1));
+        $frecuencia   = trim((string)($datos['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
+        $debeUsd      = round((float)($datos['debe_usd'] ?? 0), 2);
+        $haberInicial = round(min($debeUsd, max(0.0, (float)($datos['haber_usd'] ?? 0))), 2);
+        $saldoUsd     = round(max(0.0, $debeUsd - $haberInicial), 2);
 
-        $montoCuotaBase = (float)($cuenta['monto_cuota_usd'] ?? 0) > 0
-            ? round((float)$cuenta['monto_cuota_usd'], 2)
-            : round($debeUsd / $totalCuotas, 2);
+        if ($titularId <= 0 || $deudorId <= 0 || $debeUsd <= 0) {
+            return 0;
+        }
 
-        $fechaBaseStr = !empty($cuenta['fecha'])
-            ? $cuenta['fecha']
-            : (!empty($cuenta['fecha_credito']) ? $cuenta['fecha_credito'] : date('Y-m-d'));
-        $tsBase = strtotime($fechaBaseStr) ?: time();
+        $diasPaso  = self::intervaloDiasFrecuencia($frecuencia);
+        $cuotaBase = round($debeUsd / $numCuotas, 2);
+
+        $cuotasGeneradas = [];
+        $abonadoRest = $haberInicial;
+        $pagadasCount = 0;
+        $proximaFechaVenc = $fechaCredito;
+        $encontroProxima = false;
+
+        for ($i = 1; $i <= $numCuotas; $i++) {
+            $montoCuota = ($i === $numCuotas)
+                ? round(max(0.0, $debeUsd - ($cuotaBase * ($numCuotas - 1))), 2)
+                : $cuotaBase;
+            $offsetDias = ($i - 1) * $diasPaso;
+            $fechaVenc  = date('Y-m-d', strtotime($fechaCredito . " +{$offsetDias} days"));
+
+            $pagadoEsta = 0.00;
+            if ($abonadoRest > 0) {
+                $pagadoEsta  = min($montoCuota, $abonadoRest);
+                $abonadoRest = round($abonadoRest - $pagadoEsta, 2);
+            }
+            $saldoEsta = round(max(0.0, $montoCuota - $pagadoEsta), 2);
+
+            if ($saldoEsta <= 0.009) {
+                $estadoCuota = 'pagada';
+                $fechaPago   = $fechaCredito;
+                $pagadasCount++;
+            } else {
+                $estadoCuota = $pagadoEsta > 0 ? 'parcial' : 'pendiente';
+                $fechaPago   = null;
+                if (!$encontroProxima) {
+                    $proximaFechaVenc = $fechaVenc;
+                    $encontroProxima  = true;
+                }
+            }
+
+            if ($i === $numCuotas && !$encontroProxima) {
+                $proximaFechaVenc = $fechaVenc;
+            }
+
+            $cuotasGeneradas[] = [
+                'numero_cuota'      => $i,
+                'total_cuotas'      => $numCuotas,
+                'fecha_vencimiento' => $fechaVenc,
+                'monto_cuota_usd'   => $montoCuota,
+                'monto_pagado_usd'  => $pagadoEsta,
+                'saldo_cuota_usd'   => $saldoEsta,
+                'estado'            => $estadoCuota,
+                'fecha_pago'        => $fechaPago,
+            ];
+        }
+
+        $estadoCab = ($saldoUsd <= 0.009) ? 'saldada' : ($haberInicial > 0 ? 'parcial' : 'pendiente');
+
+        $insCab = $pdo->prepare("
+            INSERT INTO gm_cuentas_por_cobrar
+            (titular_id, deudor_id, cita_id, servicio_id, origen, descripcion,
+             fecha_credito, fecha_vencimiento, cantidad_cuotas, cuotas_pagadas,
+             frecuencia_cuotas, debe_usd, haber_usd, saldo_usd, estado)
+            VALUES
+            (:titular, :deudor, :cita, :serv, :origen, :desc,
+             :fcred, :fvenc, :ccuotas, :cpag,
+             :frec, :debe, :haber, :saldo, :estado)
+        ");
+        $insCab->execute([
+            ':titular' => $titularId,
+            ':deudor'  => $deudorId,
+            ':cita'    => $citaId,
+            ':serv'    => $servicioId,
+            ':origen'  => $origen,
+            ':desc'    => mb_substr($descripcion, 0, 255),
+            ':fcred'   => $fechaCredito,
+            ':fvenc'   => $proximaFechaVenc,
+            ':ccuotas' => $numCuotas,
+            ':cpag'    => $pagadasCount,
+            ':frec'    => $frecuencia,
+            ':debe'    => $debeUsd,
+            ':haber'   => $haberInicial,
+            ':saldo'   => $saldoUsd,
+            ':estado'  => $estadoCab,
+        ]);
+
+        $cuentaId = (int)$pdo->lastInsertId();
+
+        $insCuota = $pdo->prepare("
+            INSERT INTO gm_cuentas_por_cobrar_cuotas
+            (cuenta_id, titular_id, deudor_id, numero_cuota, total_cuotas,
+             fecha_vencimiento, monto_cuota_usd, monto_pagado_usd, saldo_cuota_usd, estado, fecha_pago)
+            VALUES
+            (:cid, :titular, :deudor, :num, :tot,
+             :fvenc, :mcuota, :mpag, :msaldo, :estado, :fpago)
+        ");
+
+        foreach ($cuotasGeneradas as $q) {
+            $insCuota->execute([
+                ':cid'     => $cuentaId,
+                ':titular' => $titularId,
+                ':deudor'  => $deudorId,
+                ':num'     => $q['numero_cuota'],
+                ':tot'     => $q['total_cuotas'],
+                ':fvenc'   => $q['fecha_vencimiento'],
+                ':mcuota'  => $q['monto_cuota_usd'],
+                ':mpag'    => $q['monto_pagado_usd'],
+                ':msaldo'  => $q['saldo_cuota_usd'],
+                ':estado'  => $q['estado'],
+                ':fpago'   => $q['fecha_pago'],
+            ]);
+        }
+
+        return $cuentaId;
+    }
+
+    /**
+     * Aplica un abono aprobado en USD sobre las cuotas detalle (FIFO) y sincroniza
+     * cuotas_pagadas y fecha_vencimiento en gm_cuentas_por_cobrar.
+     */
+    private static function aplicarPagoACuotasDetalle(
+        PDO $pdo,
+        int $cuentaId,
+        float $montoAbonoUsd,
+        string $fechaPago,
+        ?int $pagoCuotaId = null,
+        ?int $cuotaPreferida = null
+    ): array {
+        $stmtCuotas = $pdo->prepare("
+            SELECT *
+            FROM gm_cuentas_por_cobrar_cuotas
+            WHERE cuenta_id = :cid
+            ORDER BY numero_cuota ASC
+            FOR UPDATE
+        ");
+        $stmtCuotas->execute([':cid' => $cuentaId]);
+        $cuotas = $stmtCuotas->fetchAll(PDO::FETCH_ASSOC);
+
+        if (empty($cuotas)) {
+            return ['cuotas_pagadas' => 0, 'proxima_vencimiento' => $fechaPago];
+        }
+
+        // Si el paciente reportó una cuota específica, priorizarla primero antes del resto en orden FIFO
+        $ordenIds = [];
+        if ($cuotaPreferida !== null && $cuotaPreferida > 0) {
+            foreach ($cuotas as $q) {
+                if ((int)$q['numero_cuota'] === $cuotaPreferida && (float)$q['saldo_cuota_usd'] > 0.009) {
+                    $ordenIds[] = (int)$q['id'];
+                }
+            }
+        }
+        foreach ($cuotas as $q) {
+            $qid = (int)$q['id'];
+            if (!in_array($qid, $ordenIds, true) && (float)$q['saldo_cuota_usd'] > 0.009) {
+                $ordenIds[] = $qid;
+            }
+        }
+
+        $porId = [];
+        foreach ($cuotas as $q) {
+            $porId[(int)$q['id']] = $q;
+        }
+
+        $restante = round($montoAbonoUsd, 2);
+        $updCuota = $pdo->prepare("
+            UPDATE gm_cuentas_por_cobrar_cuotas
+            SET monto_pagado_usd = :mpag,
+                saldo_cuota_usd = :msaldo,
+                estado = :estado,
+                fecha_pago = :fpago,
+                pago_cuota_id = COALESCE(:pcid, pago_cuota_id)
+            WHERE id = :id
+        ");
+
+        foreach ($ordenIds as $qid) {
+            if ($restante <= 0.009) {
+                break;
+            }
+            $q = $porId[$qid];
+            $saldoCuota = round((float)$q['saldo_cuota_usd'], 2);
+            $aplicado   = min($saldoCuota, $restante);
+            $restante   = round($restante - $aplicado, 2);
+
+            $nuevoPagado = round((float)$q['monto_pagado_usd'] + $aplicado, 2);
+            $nuevoSaldo  = round(max(0.0, (float)$q['monto_cuota_usd'] - $nuevoPagado), 2);
+            $saldada     = ($nuevoSaldo <= 0.009);
+            $nuevoEstado = $saldada ? 'pagada' : 'parcial';
+            $nuevaFechaP = $saldada ? $fechaPago : ($q['fecha_pago'] ?? null);
+
+            $updCuota->execute([
+                ':mpag'   => $nuevoPagado,
+                ':msaldo' => $nuevoSaldo,
+                ':estado' => $nuevoEstado,
+                ':fpago'  => $nuevaFechaP,
+                ':pcid'   => $pagoCuotaId,
+                ':id'     => $qid,
+            ]);
+
+            $porId[$qid]['monto_pagado_usd'] = $nuevoPagado;
+            $porId[$qid]['saldo_cuota_usd']  = $nuevoSaldo;
+            $porId[$qid]['estado']           = $nuevoEstado;
+        }
+
+        $pagadasCount = 0;
+        $proximaVenc  = null;
+        $ultimaVenc   = null;
+
+        foreach ($porId as $q) {
+            $ultimaVenc = $q['fecha_vencimiento'];
+            if (($q['estado'] ?? '') === 'pagada' || (float)$q['saldo_cuota_usd'] <= 0.009) {
+                $pagadasCount++;
+            } elseif ($proximaVenc === null) {
+                $proximaVenc = $q['fecha_vencimiento'];
+            }
+        }
+
+        return [
+            'cuotas_pagadas'      => $pagadasCount,
+            'proxima_vencimiento' => $proximaVenc ?? ($ultimaVenc ?? $fechaPago),
+        ];
+    }
+
+    /**
+     * Construye el cronograma de cuotas usando las filas reales de gm_cuentas_por_cobrar_cuotas
+     * (y cruzando con reportes en revisión/rechazados de gm_pagos_cuotas).
+     */
+    public static function construirCronogramaDesdeCuotas(
+        array $cuenta,
+        array $cuotasDetalle,
+        array $reportesCuenta,
+        float $tasaActual
+    ): array {
+        $totalCuotas = max(1, (int)($cuenta['cantidad_cuotas'] ?? 1));
+        $debeUsd     = round((float)($cuenta['debe_usd'] ?? 0), 2);
+        $haberUsd    = round((float)($cuenta['haber_usd'] ?? 0), 2);
+        $tasaBcv     = $tasaActual > 0 ? $tasaActual : 1.0;
 
         $reportesPorCuota = [];
         foreach ($reportesCuenta as $rep) {
@@ -90,56 +337,86 @@ class CuentasPorCobrarController {
             }
         }
 
-        $cuotasCubiertasPorHaber = ($montoCuotaBase > 0)
-            ? (int)floor(($haberUsd + 0.01) / $montoCuotaBase)
-            : 0;
-        if (($debeUsd - $haberUsd) <= 0.01) {
-            $cuotasCubiertasPorHaber = $totalCuotas;
+        // Si por alguna razón no existieran filas en detalle, generar fallback en memoria
+        if (empty($cuotasDetalle)) {
+            $montoCuotaBase = round($debeUsd / $totalCuotas, 2);
+            $fechaBaseStr   = !empty($cuenta['fecha_credito']) ? $cuenta['fecha_credito'] : date('Y-m-d');
+            $diasPaso       = self::intervaloDiasFrecuencia((string)($cuenta['frecuencia_cuotas'] ?? 'semanal'));
+            $abonadoRest    = $haberUsd;
+
+            for ($i = 1; $i <= $totalCuotas; $i++) {
+                $montoEsta = ($i === $totalCuotas)
+                    ? round(max(0.0, $debeUsd - ($montoCuotaBase * ($totalCuotas - 1))), 2)
+                    : $montoCuotaBase;
+                $offset    = ($i - 1) * $diasPaso;
+                $fechaVenc = date('Y-m-d', strtotime($fechaBaseStr . " +{$offset} days"));
+                $pagado    = min($montoEsta, max(0.0, $abonadoRest));
+                $abonadoRest = round($abonadoRest - $pagado, 2);
+                $saldoEsta = round(max(0.0, $montoEsta - $pagado), 2);
+
+                $cuotasDetalle[] = [
+                    'numero_cuota'      => $i,
+                    'total_cuotas'      => $totalCuotas,
+                    'fecha_vencimiento' => $fechaVenc,
+                    'monto_cuota_usd'   => $montoEsta,
+                    'monto_pagado_usd'  => $pagado,
+                    'saldo_cuota_usd'   => $saldoEsta,
+                    'estado'            => ($saldoEsta <= 0.009) ? 'pagada' : ($pagado > 0 ? 'parcial' : 'pendiente'),
+                ];
+            }
         }
 
         $cronograma = [];
         $proximaCuotaPendiente = null;
+        $pagadasCount = 0;
+        $hoy = date('Y-m-d');
 
-        for ($i = 1; $i <= $totalCuotas; $i++) {
-            $montoEstaCuota = ($i === $totalCuotas)
-                ? round(max(0, $debeUsd - ($montoCuotaBase * ($totalCuotas - 1))), 2)
-                : $montoCuotaBase;
+        foreach ($cuotasDetalle as $q) {
+            $num       = (int)$q['numero_cuota'];
+            $tot       = max($totalCuotas, (int)($q['total_cuotas'] ?? $totalCuotas));
+            $fechaVenc = (string)$q['fecha_vencimiento'];
+            $montoUsd  = round((float)$q['monto_cuota_usd'], 2);
+            $pagadoUsd = round((float)$q['monto_pagado_usd'], 2);
+            $saldoUsd  = round((float)$q['saldo_cuota_usd'], 2);
 
-            $diasOffset = ($i - 1) * 7;
-            $fechaVencCuota = date('Y-m-d', strtotime("+{$diasOffset} days", $tsBase));
-
-            $repsEsta = $reportesPorCuota[$i] ?? [];
+            $repsEsta  = $reportesPorCuota[$num] ?? [];
             $ultimoRep = !empty($repsEsta) ? $repsEsta[0] : null;
 
-            $estatusCuota = 'pendiente';
-            if ($i <= $cuotasCubiertasPorHaber) {
+            $estatusCuota = (string)($q['estado'] ?? 'pendiente');
+            if ($saldoUsd <= 0.009 || $estatusCuota === 'pagada') {
                 $estatusCuota = 'pagada';
-            } elseif ($ultimoRep && ($ultimoRep['estatus'] ?? '') === 'aprobado') {
-                $estatusCuota = 'pagada';
+                $pagadasCount++;
             } elseif ($ultimoRep && ($ultimoRep['estatus'] ?? '') === 'por_verificar') {
                 $estatusCuota = 'por_verificar';
             } elseif ($ultimoRep && ($ultimoRep['estatus'] ?? '') === 'rechazado') {
                 $estatusCuota = 'rechazada';
+            } elseif ($fechaVenc < $hoy && $saldoUsd > 0.009) {
+                $estatusCuota = 'vencida';
             }
+
+            $montoCobrarUsd = $saldoUsd > 0.009 ? $saldoUsd : $montoUsd;
 
             if ($estatusCuota !== 'pagada' && $estatusCuota !== 'por_verificar' && $proximaCuotaPendiente === null) {
                 $proximaCuotaPendiente = [
-                    'cuota_numero'      => $i,
-                    'total_cuotas'      => $totalCuotas,
-                    'fecha_vencimiento' => $fechaVencCuota,
-                    'monto_usd'         => $montoEstaCuota,
-                    'monto_bs'          => round($montoEstaCuota * $tasaBcv, 2),
+                    'cuota_numero'      => $num,
+                    'total_cuotas'      => $tot,
+                    'fecha_vencimiento' => $fechaVenc,
+                    'monto_usd'         => $montoCobrarUsd,
+                    'monto_bs'          => round($montoCobrarUsd * $tasaBcv, 2),
                     'estatus'           => $estatusCuota,
                 ];
             }
 
             $cronograma[] = [
-                'cuota_numero'      => $i,
-                'total_cuotas'      => $totalCuotas,
-                'semana_label'      => "Cuota {$i} de {$totalCuotas}",
-                'fecha_vencimiento' => $fechaVencCuota,
-                'monto_usd'         => $montoEstaCuota,
-                'monto_bs'          => round($montoEstaCuota * $tasaBcv, 2),
+                'cuota_numero'      => $num,
+                'total_cuotas'      => $tot,
+                'semana_label'      => "Cuota {$num} de {$tot}",
+                'fecha_vencimiento' => $fechaVenc,
+                'monto_usd'         => $montoCobrarUsd,
+                'monto_nominal_usd' => $montoUsd,
+                'monto_pagado_usd'  => $pagadoUsd,
+                'saldo_cuota_usd'   => $saldoUsd,
+                'monto_bs'          => round($montoCobrarUsd * $tasaBcv, 2),
                 'estatus'           => $estatusCuota,
                 'ultimo_reporte'    => $ultimoRep,
             ];
@@ -147,13 +424,13 @@ class CuentasPorCobrarController {
 
         return [
             'cronograma_cuotas'       => $cronograma,
-            'cuotas_pagadas_calc'     => min($totalCuotas, $cuotasCubiertasPorHaber),
+            'cuotas_pagadas_calc'     => min($totalCuotas, $pagadasCount),
             'proxima_cuota_pendiente' => $proximaCuotaPendiente,
         ];
     }
 
     /**
-     * GET /api/finanzas/cuentas-por-cobrar?medico_id=X&paciente_id=Y
+     * GET /api/finanzas/cuentas-por-cobrar?titular_id=X&deudor_id=Y (acepta también medico_id / paciente_id)
      */
     public static function listarCuentasPorCobrar() {
         try {
@@ -163,36 +440,43 @@ class CuentasPorCobrarController {
             $condiciones = ["1=1"];
             $params = [];
 
-            if (!empty($_GET['medico_id'])) {
-                $condiciones[] = "c.medico_id = :med";
-                $params[':med'] = (int)$_GET['medico_id'];
+            $titularFiltro = (int)($_GET['titular_id'] ?? $_GET['medico_id'] ?? 0);
+            $deudorFiltro  = (int)($_GET['deudor_id'] ?? $_GET['paciente_id'] ?? 0);
+
+            if ($titularFiltro > 0) {
+                $condiciones[] = "c.titular_id = :titular";
+                $params[':titular'] = $titularFiltro;
             }
-            if (!empty($_GET['paciente_id'])) {
-                $condiciones[] = "c.paciente_id = :pac";
-                $params[':pac'] = (int)$_GET['paciente_id'];
+            if ($deudorFiltro > 0) {
+                $condiciones[] = "c.deudor_id = :deudor";
+                $params[':deudor'] = $deudorFiltro;
             }
 
             $whereSql = implode(" AND ", $condiciones);
 
             $sql = "SELECT
                         c.*,
-                        COALESCE(c.fecha, c.fecha_credito) AS fecha,
-                        COALESCE(NULLIF(c.cantidad_cuotas, 0), NULLIF(c.cuotas_semanales, 0), 1) AS cantidad_cuotas,
-                        COALESCE(NULLIF(c.cuotas_semanales, 0), NULLIF(c.cantidad_cuotas, 0), 1) AS cuotas_semanales,
-                        COALESCE(NULLIF(c.debe, 0), c.debe_usd, 0) AS debe,
-                        COALESCE(NULLIF(c.debe, 0), c.debe_usd, 0) AS monto_total_usd,
-                        COALESCE(NULLIF(c.haber, 0), c.haber_usd, 0) AS haber,
-                        COALESCE(NULLIF(c.haber, 0), c.haber_usd, 0) AS total_abonos_usd,
-                        COALESCE(NULLIF(c.saldo, 0), c.saldo_usd, 0) AS saldo,
-                        COALESCE(NULLIF(c.saldo, 0), c.saldo_usd, 0) AS saldo_pendiente_usd,
+                        c.titular_id AS medico_id,
+                        c.deudor_id AS paciente_id,
+                        c.fecha_credito AS fecha,
+                        c.cantidad_cuotas AS cuotas_semanales,
+                        c.debe_usd AS debe,
+                        c.debe_usd AS monto_total_usd,
+                        c.haber_usd AS haber,
+                        c.haber_usd AS total_abonos_usd,
+                        c.saldo_usd AS saldo,
+                        c.saldo_usd AS saldo_pendiente_usd,
                         CONCAT(p.nombre, ' ', p.apellido) AS cliente,
+                        CONCAT(p.nombre, ' ', p.apellido) AS deudor_nombre,
                         p.cedula AS paciente_cedula,
-                        CONCAT('Dr(a). ', m.nombre, ' ', m.apellido) AS medico_nombre
+                        p.cedula AS deudor_cedula,
+                        CONCAT('Dr(a). ', m.nombre, ' ', m.apellido) AS medico_nombre,
+                        CONCAT(m.nombre, ' ', m.apellido) AS titular_nombre
                     FROM gm_cuentas_por_cobrar c
-                    LEFT JOIN gm_usuarios_extendidos p ON c.paciente_id = p.user_id
-                    LEFT JOIN gm_usuarios_extendidos m ON c.medico_id = m.user_id
+                    LEFT JOIN gm_usuarios_extendidos p ON c.deudor_id = p.user_id
+                    LEFT JOIN gm_usuarios_extendidos m ON c.titular_id = m.user_id
                     WHERE $whereSql
-                    ORDER BY COALESCE(c.fecha, c.fecha_credito) DESC, c.id DESC";
+                    ORDER BY c.fecha_credito DESC, c.id DESC";
 
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
@@ -204,9 +488,23 @@ class CuentasPorCobrarController {
             $metodosCache = [];
             $cuentasIds = array_map(fn($row) => (int)$row['id'], $cuentas);
             $reportesPorCuenta = [];
+            $cuotasPorCuenta   = [];
 
             if (!empty($cuentasIds)) {
                 $inSql = implode(',', array_fill(0, count($cuentasIds), '?'));
+
+                $stmtCuotas = $pdo->prepare("
+                    SELECT *
+                    FROM gm_cuentas_por_cobrar_cuotas
+                    WHERE cuenta_id IN ($inSql)
+                    ORDER BY numero_cuota ASC
+                ");
+                $stmtCuotas->execute($cuentasIds);
+                foreach ($stmtCuotas->fetchAll(PDO::FETCH_ASSOC) as $qRow) {
+                    $cid = (int)$qRow['cuenta_id'];
+                    $cuotasPorCuenta[$cid][] = $qRow;
+                }
+
                 $stmtRep = $pdo->prepare("
                     SELECT *
                     FROM gm_pagos_cuotas
@@ -221,25 +519,28 @@ class CuentasPorCobrarController {
             }
 
             foreach ($cuentas as &$c) {
-                $cid = (int)$c['id'];
-                $medId = (int)$c['medico_id'];
-                if (!isset($metodosCache[$medId])) {
-                    $metodosCache[$medId] = self::obtenerMetodosCobroMedico($pdo, $medId);
+                $cid       = (int)$c['id'];
+                $titularId = (int)$c['titular_id'];
+                if (!isset($metodosCache[$titularId])) {
+                    $metodosCache[$titularId] = self::obtenerMetodosCobroMedico($pdo, $titularId);
                 }
-                if ((float)($c['tasa_bcv'] ?? 0) <= 0 || (float)$c['tasa_bcv'] == 1.0) {
-                    $c['tasa_bcv'] = $tasaActual;
-                }
+                $c['tasa_bcv'] = $tasaActual;
+                $c['debe_bs']  = round((float)$c['debe_usd'] * $tasaActual, 2);
+                $c['haber_bs'] = round((float)$c['haber_usd'] * $tasaActual, 2);
+                $c['saldo_bs'] = round((float)$c['saldo_usd'] * $tasaActual, 2);
 
-                $reps = $reportesPorCuenta[$cid] ?? [];
-                $infoCrono = self::construirCronogramaSemanal($c, $reps);
+                $cuotasDet = $cuotasPorCuenta[$cid] ?? [];
+                $reps      = $reportesPorCuenta[$cid] ?? [];
+                $infoCrono = self::construirCronogramaDesdeCuotas($c, $cuotasDet, $reps, $tasaActual);
 
+                $c['cuotas_detalle']          = $cuotasDet;
                 $c['cuotas_pagadas']          = max((int)($c['cuotas_pagadas'] ?? 0), $infoCrono['cuotas_pagadas_calc']);
                 $c['cronograma_cuotas']       = $infoCrono['cronograma_cuotas'];
                 $c['proxima_cuota_pendiente'] = $infoCrono['proxima_cuota_pendiente'];
                 $c['reportes_pagos']          = $reps;
                 $c['pagos_por_verificar']     = count(array_filter($reps, fn($r) => ($r['estatus'] ?? '') === 'por_verificar'));
-                $c['metodos_cobro_medico']    = $metodosCache[$medId];
-                $c['metodos_cobro']           = $metodosCache[$medId];
+                $c['metodos_cobro_medico']    = $metodosCache[$titularId];
+                $c['metodos_cobro']           = $metodosCache[$titularId];
             }
 
             echo json_encode([
@@ -267,7 +568,7 @@ class CuentasPorCobrarController {
             }
 
             $cuentaId   = (int)($input['cuenta_id'] ?? 0);
-            $pacienteId = (int)($input['paciente_id'] ?? 0);
+            $deudorId   = (int)($input['deudor_id'] ?? $input['paciente_id'] ?? 0);
             $cuotaNum   = max(1, (int)($input['cuota_numero'] ?? 1));
             $metodoPago = trim((string)($input['metodo_pago'] ?? 'Pago Móvil'));
             $bancoDest  = trim((string)($input['banco_destino'] ?? ''));
@@ -295,9 +596,9 @@ class CuentasPorCobrarController {
                 return;
             }
 
-            $medicoId    = (int)$cuenta['medico_id'];
-            $pacienteId  = $pacienteId > 0 ? $pacienteId : (int)$cuenta['paciente_id'];
-            $totalCuotas = max(1, (int)($cuenta['cantidad_cuotas'] ?? $cuenta['cuotas_semanales'] ?? 1));
+            $titularId   = (int)$cuenta['titular_id'];
+            $deudorId    = $deudorId > 0 ? $deudorId : (int)$cuenta['deudor_id'];
+            $totalCuotas = max(1, (int)($cuenta['cantidad_cuotas'] ?? 1));
 
             $chkDup = $pdo->prepare("
                 SELECT id, estatus
@@ -380,8 +681,8 @@ class CuentasPorCobrarController {
             ");
             $ins->execute([
                 ':cid'   => $cuentaId,
-                ':med'   => $medicoId,
-                ':pac'   => $pacienteId,
+                ':med'   => $titularId,
+                ':pac'   => $deudorId,
                 ':cnum'  => $cuotaNum,
                 ':tc'    => $totalCuotas,
                 ':fpago' => $fechaPago,
@@ -412,7 +713,7 @@ class CuentasPorCobrarController {
     }
 
     /**
-     * GET /api/finanzas/pagos-reportados?medico_id=X&paciente_id=Y&cuenta_id=Z&estatus=por_verificar
+     * GET /api/finanzas/pagos-reportados?titular_id=X&deudor_id=Y&cuenta_id=Z&estatus=por_verificar
      */
     public static function listarPagosReportados() {
         try {
@@ -422,13 +723,16 @@ class CuentasPorCobrarController {
             $condiciones = ["1=1"];
             $params = [];
 
-            if (!empty($_GET['medico_id'])) {
+            $titularFiltro = (int)($_GET['titular_id'] ?? $_GET['medico_id'] ?? 0);
+            $deudorFiltro  = (int)($_GET['deudor_id'] ?? $_GET['paciente_id'] ?? 0);
+
+            if ($titularFiltro > 0) {
                 $condiciones[] = "r.medico_id = :med";
-                $params[':med'] = (int)$_GET['medico_id'];
+                $params[':med'] = $titularFiltro;
             }
-            if (!empty($_GET['paciente_id'])) {
+            if ($deudorFiltro > 0) {
                 $condiciones[] = "r.paciente_id = :pac";
-                $params[':pac'] = (int)$_GET['paciente_id'];
+                $params[':pac'] = $deudorFiltro;
             }
             if (!empty($_GET['cuenta_id'])) {
                 $condiciones[] = "r.cuenta_id = :cid";
@@ -443,8 +747,11 @@ class CuentasPorCobrarController {
             $stmt = $pdo->prepare("
                 SELECT
                     r.*,
+                    r.medico_id AS titular_id,
+                    r.paciente_id AS deudor_id,
                     c.descripcion AS cuenta_descripcion,
                     CONCAT(p.nombre, ' ', p.apellido) AS paciente_nombre,
+                    CONCAT(p.nombre, ' ', p.apellido) AS deudor_nombre,
                     p.cedula AS paciente_cedula
                 FROM gm_pagos_cuotas r
                 LEFT JOIN gm_cuentas_por_cobrar c ON r.cuenta_id = c.id
@@ -561,7 +868,7 @@ class CuentasPorCobrarController {
 
                 echo json_encode([
                     "status"  => "success",
-                    "mensaje" => "Pago rechazado. El paciente podrá reportar nuevamente la cuota #{$rep['cuota_numero']}."
+                    "mensaje" => "Pago rechazado. El deudor podrá reportar nuevamente la cuota #{$rep['cuota_numero']}."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
@@ -582,46 +889,47 @@ class CuentasPorCobrarController {
             $montoBs  = round((float)$rep['monto_bs'], 2);
             $tasaBcv  = (float)$rep['tasa_bcv'] > 0 ? (float)$rep['tasa_bcv'] : 1.0000;
 
-            $debeActualUsd  = max((float)($cuenta['debe'] ?? 0), (float)($cuenta['debe_usd'] ?? 0));
-            $haberActualUsd = max((float)($cuenta['haber'] ?? 0), (float)($cuenta['haber_usd'] ?? 0));
+            $debeActualUsd  = round((float)$cuenta['debe_usd'], 2);
+            $haberActualUsd = round((float)$cuenta['haber_usd'], 2);
             $nuevoHaberUsd  = round(min($debeActualUsd, $haberActualUsd + $montoUsd), 2);
-            $nuevoSaldoUsd  = round(max(0, $debeActualUsd - $nuevoHaberUsd), 2);
+            $nuevoSaldoUsd  = round(max(0.0, $debeActualUsd - $nuevoHaberUsd), 2);
+            $nuevoEstado    = ($nuevoSaldoUsd <= 0.009) ? 'saldada' : 'parcial';
 
-            $debeActualBs  = (float)($cuenta['debe_bs'] ?? 0) > 0 ? (float)$cuenta['debe_bs'] : round($debeActualUsd * $tasaBcv, 2);
-            $haberActualBs = (float)($cuenta['haber_bs'] ?? 0) > 0 ? (float)$cuenta['haber_bs'] : round($haberActualUsd * $tasaBcv, 2);
-            $nuevoHaberBs  = round($haberActualBs + $montoBs, 2);
-            $nuevoSaldoBs  = round(max(0, $debeActualBs - $nuevoHaberBs), 2);
-            $nuevoEstado   = ($nuevoSaldoUsd <= 0.009) ? 'pagado' : 'parcial';
+            $syncCuotas = self::aplicarPagoACuotasDetalle(
+                $pdo,
+                $cuentaId,
+                $montoUsd,
+                (string)$rep['fecha_pago'],
+                $reporteId,
+                (int)$rep['cuota_numero']
+            );
 
-            $totalCuotas   = max(1, (int)($cuenta['cantidad_cuotas'] ?? $cuenta['cuotas_semanales'] ?? $rep['total_cuotas'] ?? 1));
-            $cuotasPagadas = min($totalCuotas, max((int)($cuenta['cuotas_pagadas'] ?? 0) + 1, (int)$rep['cuota_numero']));
+            $totalCuotas   = max(1, (int)($cuenta['cantidad_cuotas'] ?? $rep['total_cuotas'] ?? 1));
+            $cuotasPagadas = max($syncCuotas['cuotas_pagadas'], (int)($cuenta['cuotas_pagadas'] ?? 0));
+            if ($nuevoSaldoUsd <= 0.009) {
+                $cuotasPagadas = $totalCuotas;
+            }
 
             $updCxc = $pdo->prepare("
                 UPDATE gm_cuentas_por_cobrar
-                SET haber = :haber1,
-                    haber_usd = :haber2,
-                    saldo = :saldo1,
-                    saldo_usd = :saldo2,
-                    haber_bs = :haber_bs,
-                    saldo_bs = :saldo_bs,
+                SET haber_usd = :haber,
+                    saldo_usd = :saldo,
                     cuotas_pagadas = :cpag,
+                    fecha_vencimiento = :fvenc,
                     estado = :estado
                 WHERE id = :id
             ");
             $updCxc->execute([
-                ':haber1'   => $nuevoHaberUsd,
-                ':haber2'   => $nuevoHaberUsd,
-                ':saldo1'   => $nuevoSaldoUsd,
-                ':saldo2'   => $nuevoSaldoUsd,
-                ':haber_bs' => $nuevoHaberBs,
-                ':saldo_bs' => $nuevoSaldoBs,
-                ':cpag'     => $cuotasPagadas,
-                ':estado'   => $nuevoEstado,
-                ':id'       => $cuentaId,
+                ':haber'  => $nuevoHaberUsd,
+                ':saldo'  => $nuevoSaldoUsd,
+                ':cpag'   => $cuotasPagadas,
+                ':fvenc'  => $syncCuotas['proxima_vencimiento'],
+                ':estado' => $nuevoEstado,
+                ':id'     => $cuentaId,
             ]);
 
-            $descBase = trim((string)($cuenta['descripcion'] ?? 'Servicio financiado'));
-            $conceptoFin = "Cuota semanal ({$rep['cuota_numero']}/{$totalCuotas}) - {$descBase} - {$rep['metodo_pago']} Ref: {$rep['referencia']}";
+            $descBase    = trim((string)($cuenta['descripcion'] ?? 'Servicio financiado'));
+            $conceptoFin = "Cuota ({$rep['cuota_numero']}/{$totalCuotas}) - {$descBase} - {$rep['metodo_pago']} Ref: {$rep['referencia']}";
 
             $insFin = $pdo->prepare("
                 INSERT INTO gm_finanzas
@@ -630,8 +938,8 @@ class CuentasPorCobrarController {
                 (:med, :pac, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
             ");
             $insFin->execute([
-                ':med'      => (int)$rep['medico_id'],
-                ':pac'      => (int)$rep['paciente_id'],
+                ':med'      => (int)$cuenta['titular_id'],
+                ':pac'      => (int)$cuenta['deudor_id'],
                 ':fecha'    => $rep['fecha_pago'],
                 ':concepto' => mb_substr($conceptoFin, 0, 250),
                 ':debe'     => $montoUsd,
@@ -661,7 +969,7 @@ class CuentasPorCobrarController {
                 "mensaje"         => "Cuota #{$rep['cuota_numero']} aprobada y acreditada al Haber de Cuentas por Cobrar y al Debe de Finanzas.",
                 "finanza_id"      => $finanzaId,
                 "nuevo_saldo_usd" => $nuevoSaldoUsd,
-                "nuevo_saldo_bs"  => $nuevoSaldoBs
+                "nuevo_saldo_bs"  => round($nuevoSaldoUsd * $tasaBcv, 2)
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -682,10 +990,10 @@ class CuentasPorCobrarController {
                 $input = json_decode(file_get_contents('php://input'), true) ?: [];
             }
 
-            $cuentaId   = (int)($input['cuenta_id'] ?? $input['id'] ?? 0);
-            $medicoId   = (int)($input['medico_id'] ?? 0);
-            $pacienteId = (int)($input['paciente_id'] ?? 0);
-            $concepto   = trim((string)($input['concepto'] ?? 'Abono a cuenta por cobrar'));
+            $cuentaId  = (int)($input['cuenta_id'] ?? $input['id'] ?? 0);
+            $titularId = (int)($input['titular_id'] ?? $input['medico_id'] ?? 0);
+            $deudorId  = (int)($input['deudor_id'] ?? $input['paciente_id'] ?? 0);
+            $concepto  = trim((string)($input['concepto'] ?? 'Abono a cuenta por cobrar'));
 
             $pdo = Database::conectar();
             FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
@@ -713,6 +1021,8 @@ class CuentasPorCobrarController {
                 return;
             }
 
+            $fechaMov = !empty($input['fecha']) ? substr(trim((string)$input['fecha']), 0, 10) : date('Y-m-d');
+
             $pdo->beginTransaction();
 
             $nuevoSaldoUsd = null;
@@ -730,12 +1040,12 @@ class CuentasPorCobrarController {
                     return;
                 }
 
-                $medicoId   = $medicoId > 0 ? $medicoId : (int)$cuenta['medico_id'];
-                $pacienteId = $pacienteId > 0 ? $pacienteId : (int)$cuenta['paciente_id'];
+                $titularId = $titularId > 0 ? $titularId : (int)$cuenta['titular_id'];
+                $deudorId  = $deudorId > 0 ? $deudorId : (int)$cuenta['deudor_id'];
 
-                $debeActualUsd  = max((float)($cuenta['debe'] ?? 0), (float)($cuenta['debe_usd'] ?? 0));
-                $haberActualUsd = max((float)($cuenta['haber'] ?? 0), (float)($cuenta['haber_usd'] ?? 0));
-                $saldoActualUsd = max(0, $debeActualUsd - $haberActualUsd);
+                $debeActualUsd  = round((float)$cuenta['debe_usd'], 2);
+                $haberActualUsd = round((float)$cuenta['haber_usd'], 2);
+                $saldoActualUsd = round(max(0.0, $debeActualUsd - $haberActualUsd), 2);
 
                 if ($montoUsd > ($saldoActualUsd + 0.01)) {
                     $pdo->rollBack();
@@ -745,54 +1055,44 @@ class CuentasPorCobrarController {
                 }
 
                 $nuevoHaberUsd = round($haberActualUsd + $montoUsd, 2);
-                $nuevoSaldoUsd = round(max(0, $debeActualUsd - $nuevoHaberUsd), 2);
+                $nuevoSaldoUsd = round(max(0.0, $debeActualUsd - $nuevoHaberUsd), 2);
+                $nuevoSaldoBs  = round($nuevoSaldoUsd * $tasaBcv, 2);
+                $nuevoEstado   = ($nuevoSaldoUsd <= 0.009) ? 'saldada' : 'parcial';
 
-                $debeActualBs  = (float)($cuenta['debe_bs'] ?? 0) > 0 ? (float)$cuenta['debe_bs'] : round($debeActualUsd * $tasaBcv, 2);
-                $haberActualBs = (float)($cuenta['haber_bs'] ?? 0) > 0 ? (float)$cuenta['haber_bs'] : round($haberActualUsd * $tasaBcv, 2);
-                $nuevoHaberBs  = round($haberActualBs + $montoBs, 2);
-                $nuevoSaldoBs  = round(max(0, $debeActualBs - $nuevoHaberBs), 2);
-                $nuevoEstado   = ($nuevoSaldoUsd <= 0.009) ? 'pagado' : 'parcial';
+                $syncCuotas = self::aplicarPagoACuotasDetalle($pdo, $cuentaId, $montoUsd, $fechaMov);
 
-                $totalCuotas   = max(1, (int)($cuenta['cantidad_cuotas'] ?? $cuenta['cuotas_semanales'] ?? 1));
-                $montoCuota    = ($totalCuotas > 0) ? ($debeActualUsd / $totalCuotas) : $debeActualUsd;
-                $cuotasPagadas = ($montoCuota > 0) ? min($totalCuotas, (int)floor(($nuevoHaberUsd + 0.01) / $montoCuota)) : 1;
+                $totalCuotas   = max(1, (int)($cuenta['cantidad_cuotas'] ?? 1));
+                $cuotasPagadas = $syncCuotas['cuotas_pagadas'];
                 if ($nuevoSaldoUsd <= 0.009) {
                     $cuotasPagadas = $totalCuotas;
                 }
 
                 $updCxc = $pdo->prepare("
                     UPDATE gm_cuentas_por_cobrar
-                    SET haber = :haber1,
-                        haber_usd = :haber2,
-                        saldo = :saldo1,
-                        saldo_usd = :saldo2,
-                        haber_bs = :haber_bs,
-                        saldo_bs = :saldo_bs,
+                    SET haber_usd = :haber,
+                        saldo_usd = :saldo,
                         cuotas_pagadas = :cpag,
+                        fecha_vencimiento = :fvenc,
                         estado = :estado
                     WHERE id = :id
                 ");
                 $updCxc->execute([
-                    ':haber1'   => $nuevoHaberUsd,
-                    ':haber2'   => $nuevoHaberUsd,
-                    ':saldo1'   => $nuevoSaldoUsd,
-                    ':saldo2'   => $nuevoSaldoUsd,
-                    ':haber_bs' => $nuevoHaberBs,
-                    ':saldo_bs' => $nuevoSaldoBs,
-                    ':cpag'     => $cuotasPagadas,
-                    ':estado'   => $nuevoEstado,
-                    ':id'       => $cuentaId,
+                    ':haber'  => $nuevoHaberUsd,
+                    ':saldo'  => $nuevoSaldoUsd,
+                    ':cpag'   => $cuotasPagadas,
+                    ':fvenc'  => $syncCuotas['proxima_vencimiento'],
+                    ':estado' => $nuevoEstado,
+                    ':id'     => $cuentaId,
                 ]);
             }
 
-            if ($medicoId <= 0) {
+            if ($titularId <= 0) {
                 $pdo->rollBack();
                 http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "El campo medico_id es obligatorio."], JSON_UNESCAPED_UNICODE);
+                echo json_encode(["status" => "error", "mensaje" => "El campo titular_id es obligatorio."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
-            $fechaMov = !empty($input['fecha']) ? substr(trim((string)$input['fecha']), 0, 10) : date('Y-m-d');
             $conceptoFinal = (stripos($concepto, 'abono') === false)
                 ? "Abono CxC: {$concepto}"
                 : $concepto;
@@ -804,8 +1104,8 @@ class CuentasPorCobrarController {
                 (:med, :pac, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
             ");
             $insFin->execute([
-                ':med'      => $medicoId,
-                ':pac'      => $pacienteId,
+                ':med'      => $titularId,
+                ':pac'      => $deudorId,
                 ':fecha'    => $fechaMov,
                 ':concepto' => $conceptoFinal,
                 ':debe'     => $montoUsd,

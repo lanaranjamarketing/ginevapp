@@ -602,16 +602,10 @@ class BiolinkController {
         ];
     }
 
-    private static function intervaloDiasPorFrecuencia(string $frecuencia): int {
-        $f = mb_strtolower(trim($frecuencia), 'UTF-8');
-        if (strpos($f, 'quincen') !== false || strpos($f, 'biweek') !== false) return 15;
-        if (strpos($f, 'mensual') !== false || strpos($f, 'mes') !== false || strpos($f, 'month') !== false) return 30;
-        if (strpos($f, 'diari') !== false || strpos($f, 'day') !== false) return 1;
-        return 7;
-    }
-
     /**
-     * Genera las cuotas de financiamiento en gm_cuentas_por_cobrar y/o gm_finanzas
+     * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId),
+     * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas y asienta la 1ra cuota
+     * en el 'debe' de gm_finanzas.
      */
     private static function registrarCuentasPorCobrarFinanciamiento(
         PDO $pdo,
@@ -620,35 +614,47 @@ class BiolinkController {
         int $citaId,
         array $pacInfo,
         array $input
-    ): void {
+    ): array {
         $esFinanciado = intval($input['es_financiado'] ?? 0) === 1;
-        $montoFinanciadoTotal = floatval($input['monto_financiado_usd'] ?? 0);
+        $montoFinanciadoTotal = round(floatval($input['monto_financiado_usd'] ?? 0), 2);
         if (!$esFinanciado && $montoFinanciadoTotal <= 0) {
-            return;
+            return [];
+        }
+
+        if (class_exists(FinanzaServicioController::class)) {
+            FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
         }
 
         $tasaBcv = self::obtenerTasaBcvActual($pdo);
         $fechaBase = trim((string)($input['fecha_credito'] ?? date('Y-m-d')));
         if (strtotime($fechaBase) === false) {
             $fechaBase = date('Y-m-d');
+        } else {
+            $fechaBase = date('Y-m-d', strtotime($fechaBase));
         }
 
-        $detalleFin = is_array($input['detalle_financiamiento'] ?? null)
-            ? $input['detalle_financiamiento']
-            : [];
+        $detalleFin = $input['detalle_financiamiento'] ?? [];
+        if (is_string($detalleFin) && trim($detalleFin) !== '') {
+            $dec = json_decode($detalleFin, true);
+            $detalleFin = is_array($dec) ? $dec : [];
+        }
+        if (!is_array($detalleFin)) {
+            $detalleFin = [];
+        }
 
         // Construir lista de planes financiados (uno por servicio financiado o un plan global)
         $planes = [];
         foreach ($detalleFin as $item) {
             if (!is_array($item)) continue;
-            $itemFin = !empty($item['financiado']) || (($item['modalidad_pago'] ?? '') === 'financiado');
-            $precioItem = floatval($item['precio_usd'] ?? 0);
+            $itemFin = !empty($item['financiado']) || (strtolower((string)($item['modalidad_pago'] ?? '')) === 'financiado');
+            $precioItem = round(floatval($item['precio_usd'] ?? $item['precio'] ?? 0), 2);
             if ($itemFin && $precioItem > 0) {
                 $numCuotas = max(1, intval($item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 1));
                 $frec = trim((string)($item['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
+                $srvId = intval($item['servicio_id'] ?? $item['id'] ?? 0);
                 $planes[] = [
-                    'servicio_id'     => intval($item['servicio_id'] ?? 0),
-                    'nombre_servicio' => trim((string)($item['nombre_servicio'] ?? 'Servicio financiado')),
+                    'servicio_id'     => $srvId > 0 ? $srvId : null,
+                    'nombre_servicio' => trim((string)($item['nombre_servicio'] ?? $item['nombre'] ?? 'Servicio financiado')),
                     'monto_total_usd' => $precioItem,
                     'num_cuotas'      => $numCuotas,
                     'frecuencia'      => $frec,
@@ -657,9 +663,9 @@ class BiolinkController {
         }
 
         if (empty($planes) && $montoFinanciadoTotal > 0) {
-            $numCuotas = max(1, intval($input['cuotas_semanales'] ?? 1));
+            $numCuotas = max(1, intval($input['cuotas_semanales'] ?? $input['cantidad_cuotas'] ?? 1));
             $planes[] = [
-                'servicio_id'     => 0,
+                'servicio_id'     => null,
                 'nombre_servicio' => trim((string)($input['procedimiento'] ?? $input['motivo'] ?? 'Servicio médico financiado')),
                 'monto_total_usd' => $montoFinanciadoTotal,
                 'num_cuotas'      => $numCuotas,
@@ -667,100 +673,76 @@ class BiolinkController {
             ];
         }
 
-        // Detectar tablas disponibles de Cuentas por Cobrar
-        $colsCxc = null;
-        foreach (['gm_cuentas_por_cobrar', 'gm_cuentas_cobrar', 'gm_cxc'] as $tCxc) {
-            try {
-                $colsCxc = self::columnasTabla($pdo, $tCxc);
-                $tablaCxc = $tCxc;
-                break;
-            } catch (Exception $_) {}
-        }
-
-        $colsFin = null;
-        try {
-            $colsFin = self::columnasTabla($pdo, 'gm_finanzas');
-        } catch (Exception $_) {}
+        $cxcIds = [];
 
         foreach ($planes as $plan) {
             $numCuotas   = $plan['num_cuotas'];
             $montoTotal  = $plan['monto_total_usd'];
-            $montoCuota  = round($montoTotal / $numCuotas, 2);
-            $diasPaso    = self::intervaloDiasPorFrecuencia($plan['frecuencia']);
             $nomServicio = $plan['nombre_servicio'];
+            $descCxc     = "{$nomServicio} ({$numCuotas} cuotas) — Cita #{$citaId}";
 
-            for ($i = 1; $i <= $numCuotas; $i++) {
-                // Ajustar centavos en la última cuota para cuadrar exacto
-                $cuotaActualUsd = ($i === $numCuotas)
-                    ? round($montoTotal - ($montoCuota * ($numCuotas - 1)), 2)
-                    : $montoCuota;
-                $cuotaActualBs = round($cuotaActualUsd * $tasaBcv, 2);
-
-                $diasOffset = ($i - 1) * $diasPaso;
-                $fechaVenc = date('Y-m-d', strtotime($fechaBase . " +{$diasOffset} days"));
-                $concepto = "Cuota $i/$numCuotas - $nomServicio (Cita #$citaId)";
-
-                // 1. Insertar en tabla específica de Cuentas por Cobrar si existe
-                if ($colsCxc !== null && isset($tablaCxc)) {
-                    $c = ['medico_id'];
-                    $v = [$medicoId];
-
-                    if (in_array('paciente_id', $colsCxc, true)) { $c[] = 'paciente_id'; $v[] = $pacienteId; }
-                    if (in_array('cita_id', $colsCxc, true)) { $c[] = 'cita_id'; $v[] = $citaId; }
-                    if (in_array('servicio_id', $colsCxc, true) && $plan['servicio_id'] > 0) { $c[] = 'servicio_id'; $v[] = $plan['servicio_id']; }
-                    if (in_array('paciente_nombre', $colsCxc, true)) { $c[] = 'paciente_nombre'; $v[] = $pacInfo['nombre']; }
-                    if (in_array('cliente_nombre', $colsCxc, true)) { $c[] = 'cliente_nombre'; $v[] = $pacInfo['nombre']; }
-                    if (in_array('paciente_cedula', $colsCxc, true)) { $c[] = 'paciente_cedula'; $v[] = $pacInfo['cedula']; }
-                    if (in_array('paciente_telefono', $colsCxc, true)) { $c[] = 'paciente_telefono'; $v[] = $pacInfo['telefono']; }
-                    if (in_array('concepto', $colsCxc, true)) { $c[] = 'concepto'; $v[] = $concepto; }
-                    elseif (in_array('descripcion', $colsCxc, true)) { $c[] = 'descripcion'; $v[] = $concepto; }
-                    if (in_array('numero_cuota', $colsCxc, true)) { $c[] = 'numero_cuota'; $v[] = $i; }
-                    if (in_array('total_cuotas', $colsCxc, true)) { $c[] = 'total_cuotas'; $v[] = $numCuotas; }
-                    if (in_array('monto_usd', $colsCxc, true)) { $c[] = 'monto_usd'; $v[] = $cuotaActualUsd; }
-                    elseif (in_array('monto', $colsCxc, true)) { $c[] = 'monto'; $v[] = $cuotaActualUsd; }
-                    if (in_array('saldo_usd', $colsCxc, true)) { $c[] = 'saldo_usd'; $v[] = $cuotaActualUsd; }
-                    elseif (in_array('saldo_pendiente', $colsCxc, true)) { $c[] = 'saldo_pendiente'; $v[] = $cuotaActualUsd; }
-                    if (in_array('monto_bs', $colsCxc, true)) { $c[] = 'monto_bs'; $v[] = $cuotaActualBs; }
-                    if (in_array('tasa_bcv', $colsCxc, true)) { $c[] = 'tasa_bcv'; $v[] = $tasaBcv; }
-                    if (in_array('fecha_emision', $colsCxc, true)) { $c[] = 'fecha_emision'; $v[] = $fechaBase; }
-                    if (in_array('fecha_vencimiento', $colsCxc, true)) { $c[] = 'fecha_vencimiento'; $v[] = $fechaVenc; }
-                    if (in_array('estado', $colsCxc, true)) { $c[] = 'estado'; $v[] = 'pendiente'; }
-                    elseif (in_array('estatus', $colsCxc, true)) { $c[] = 'estatus'; $v[] = 'pendiente'; }
-                    if (in_array('origen', $colsCxc, true)) { $c[] = 'origen'; $v[] = 'biolink'; }
-
-                    $sqlCxc = "INSERT INTO `$tablaCxc` (" . implode(', ', $c) . ") VALUES (" . implode(', ', array_fill(0, count($v), '?')) . ")";
-                    $pdo->prepare($sqlCxc)->execute($v);
-                }
-
-                // 2. Registrar también en gm_finanzas como cuenta_por_cobrar si existe la tabla
-                if ($colsFin !== null) {
-                    $cf = ['medico_id'];
-                    $vf = [$medicoId];
-
-                    if (in_array('paciente_id', $colsFin, true)) { $cf[] = 'paciente_id'; $vf[] = $pacienteId; }
-                    if (in_array('cita_id', $colsFin, true)) { $cf[] = 'cita_id'; $vf[] = $citaId; }
-                    if (in_array('cliente_nombre', $colsFin, true)) { $cf[] = 'cliente_nombre'; $vf[] = $pacInfo['nombre']; }
-                    elseif (in_array('paciente_nombre', $colsFin, true)) { $cf[] = 'paciente_nombre'; $vf[] = $pacInfo['nombre']; }
-                    if (in_array('tipo', $colsFin, true)) { $cf[] = 'tipo'; $vf[] = 'cuenta_por_cobrar'; }
-                    elseif (in_array('tipo_movimiento', $colsFin, true)) { $cf[] = 'tipo_movimiento'; $vf[] = 'cuenta_por_cobrar'; }
-                    if (in_array('concepto', $colsFin, true)) { $cf[] = 'concepto'; $vf[] = $concepto; }
-                    elseif (in_array('descripcion', $colsFin, true)) { $cf[] = 'descripcion'; $vf[] = $concepto; }
-                    if (in_array('monto_usd', $colsFin, true)) { $cf[] = 'monto_usd'; $vf[] = $cuotaActualUsd; }
-                    elseif (in_array('total_usd', $colsFin, true)) { $cf[] = 'total_usd'; $vf[] = $cuotaActualUsd; }
-                    if (in_array('monto_bs', $colsFin, true)) { $cf[] = 'monto_bs'; $vf[] = $cuotaActualBs; }
-                    elseif (in_array('total_bs', $colsFin, true)) { $cf[] = 'total_bs'; $vf[] = $cuotaActualBs; }
-                    if (in_array('tasa_bcv', $colsFin, true)) { $cf[] = 'tasa_bcv'; $vf[] = $tasaBcv; }
-                    if (in_array('estado', $colsFin, true)) { $cf[] = 'estado'; $vf[] = 'pendiente'; }
-                    elseif (in_array('estatus', $colsFin, true)) { $cf[] = 'estatus'; $vf[] = 'pendiente'; }
-                    if (in_array('fecha', $colsFin, true)) { $cf[] = 'fecha'; $vf[] = $fechaVenc; }
-                    elseif (in_array('fecha_vencimiento', $colsFin, true)) { $cf[] = 'fecha_vencimiento'; $vf[] = $fechaVenc; }
-                    elseif (in_array('fecha_registro', $colsFin, true)) { $cf[] = 'fecha_registro'; $vf[] = date('Y-m-d H:i:s'); }
-
-                    $sqlFin = "INSERT INTO gm_finanzas (" . implode(', ', $cf) . ") VALUES (" . implode(', ', array_fill(0, count($vf), '?')) . ")";
-                    $pdo->prepare($sqlFin)->execute($vf);
+            if (class_exists(CuentasPorCobrarController::class)) {
+                $cxcId = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
+                    'titular_id'        => $medicoId,
+                    'deudor_id'         => $pacienteId,
+                    'cita_id'           => $citaId,
+                    'servicio_id'       => $plan['servicio_id'],
+                    'origen'            => 'biolink',
+                    'descripcion'       => $descCxc,
+                    'fecha_credito'     => $fechaBase,
+                    'cantidad_cuotas'   => $numCuotas,
+                    'frecuencia_cuotas' => $plan['frecuencia'],
+                    'debe_usd'          => $montoTotal,
+                    'haber_usd'         => 0.00,
+                ]);
+                if ($cxcId > 0) {
+                    $cxcIds[] = $cxcId;
                 }
             }
+
+            // Asentar 1ra cuota en el 'debe' de gm_finanzas
+            $primeraCuotaUsd = round($montoTotal / $numCuotas, 2);
+            $debeBs = round($primeraCuotaUsd * $tasaBcv, 2);
+
+            try {
+                $saldoPrevStmt = $pdo->prepare("
+                    SELECT COALESCE(saldo, 0) AS saldo_usd, COALESCE(saldo_bs, 0) AS saldo_bs
+                    FROM gm_finanzas
+                    WHERE medico_id = :med
+                    ORDER BY id DESC
+                    LIMIT 1
+                ");
+                $saldoPrevStmt->execute([':med' => $medicoId]);
+                $prevRow = $saldoPrevStmt->fetch(PDO::FETCH_ASSOC);
+                $saldoPrevUsd = floatval($prevRow['saldo_usd'] ?? 0);
+                $saldoPrevBs  = floatval($prevRow['saldo_bs'] ?? 0);
+
+                $nuevoSaldoUsd = round($saldoPrevUsd + $primeraCuotaUsd, 2);
+                $nuevoSaldoBs  = round($saldoPrevBs + $debeBs, 2);
+
+                $conceptoCuota = "1ra cuota (1/{$numCuotas}) financiamiento BioLink - {$nomServicio} (Cita #{$citaId})";
+
+                $insFin = $pdo->prepare("
+                    INSERT INTO gm_finanzas
+                        (medico_id, paciente_id, cita_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
+                    VALUES
+                        (:med, :pac, :cid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
+                ");
+                $insFin->execute([
+                    ':med'      => $medicoId,
+                    ':pac'      => $pacienteId,
+                    ':cid'      => $citaId,
+                    ':concepto' => $conceptoCuota,
+                    ':debe'     => $primeraCuotaUsd,
+                    ':saldo'    => $nuevoSaldoUsd,
+                    ':debe_bs'  => $debeBs,
+                    ':saldo_bs' => $nuevoSaldoBs,
+                    ':tasa'     => $tasaBcv,
+                ]);
+            } catch (Exception $_) {}
         }
+
+        return $cxcIds;
     }
 
     /**
@@ -768,17 +750,17 @@ class BiolinkController {
      */
     public static function agendarCita(array $input) {
         try {
-            $medicoId     = intval($input['medico_id'] ?? 0);
-            $calendarioId = intval($input['calendario_id'] ?? 0);
-            $sedeId       = intval($input['sede_id'] ?? 0);
-            $nombre       = trim((string)($input['nombre'] ?? ''));
-            $apellido     = trim((string)($input['apellido'] ?? ''));
-            $fechaCita    = trim((string)($input['fecha_cita'] ?? ''));
-            $horaCita     = trim((string)($input['hora_cita'] ?? '08:00'));
-            $modalidad    = trim((string)($input['modalidad'] ?? 'bloques'));
+            $medicoId      = intval($input['medico_id'] ?? 0);
+            $calendarioId  = intval($input['calendario_id'] ?? 0);
+            $sedeId        = intval($input['sede_id'] ?? 0);
+            $nombre        = trim((string)($input['nombre'] ?? ''));
+            $apellido      = trim((string)($input['apellido'] ?? ''));
+            $fechaCita     = trim((string)($input['fecha_cita'] ?? ''));
+            $horaCita      = trim((string)($input['hora_cita'] ?? '08:00'));
+            $modalidad     = trim((string)($input['modalidad'] ?? 'bloques'));
             $procedimiento = trim((string)($input['procedimiento'] ?? ''));
-            $motivoRaw    = trim((string)($input['motivo'] ?? ''));
-            $motivo       = $procedimiento !== ''
+            $motivoRaw     = trim((string)($input['motivo'] ?? ''));
+            $motivo        = $procedimiento !== ''
                 ? ($motivoRaw !== '' ? "$procedimiento — $motivoRaw" : $procedimiento)
                 : ($motivoRaw !== '' ? $motivoRaw : 'Cita agendada desde BioLink');
 
@@ -789,6 +771,8 @@ class BiolinkController {
             }
 
             $pdo = Database::conectar();
+            $pdo->beginTransaction();
+
             $pacInfo = self::obtenerOCrearPaciente($pdo, $input, $medicoId);
             $pacienteId = $pacInfo['paciente_id'];
 
@@ -829,6 +813,18 @@ class BiolinkController {
                 $campos[] = 'total_usd';
                 $valores[] = $totalUsd;
             }
+            if (isset($input['monto_contado_usd']) && in_array('monto_contado_usd', $colsCita, true)) {
+                $campos[] = 'monto_contado_usd';
+                $valores[] = round(floatval($input['monto_contado_usd']), 2);
+            }
+            if (isset($input['monto_financiado_usd']) && in_array('monto_financiado_usd', $colsCita, true)) {
+                $campos[] = 'monto_financiado_usd';
+                $valores[] = round(floatval($input['monto_financiado_usd']), 2);
+            }
+            if (isset($input['cuotas_semanales']) && in_array('cuotas_semanales', $colsCita, true)) {
+                $campos[] = 'cuotas_semanales';
+                $valores[] = intval($input['cuotas_semanales']);
+            }
             if (in_array('es_financiado', $colsCita, true)) {
                 $campos[] = 'es_financiado';
                 $valores[] = intval($input['es_financiado'] ?? 0);
@@ -840,17 +836,23 @@ class BiolinkController {
             $stmtCita->execute($valores);
             $citaId = intval($pdo->lastInsertId());
 
-            // Si la cita tiene financiamiento, calcular cuotas y almacenar en Cuentas por Cobrar
-            self::registrarCuentasPorCobrarFinanciamiento($pdo, $medicoId, $pacienteId, $citaId, $pacInfo, $input);
+            // Si la cita tiene financiamiento, crear Cabecera + Detalle de cuotas en Cuentas por Cobrar
+            $cxcIds = self::registrarCuentasPorCobrarFinanciamiento($pdo, $medicoId, $pacienteId, $citaId, $pacInfo, $input);
+
+            $pdo->commit();
 
             echo json_encode([
                 "status"      => "success",
                 "mensaje"     => "¡Cita reservada exitosamente! Te esperamos en consulta.",
                 "cita_id"     => $citaId,
                 "paciente_id" => $pacienteId,
+                "cxc_ids"     => $cxcIds,
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
+            if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             http_response_code(500);
             echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
         }

@@ -59,75 +59,59 @@ class FinanzaServicioController {
                 }
             }
 
+            // Tabla cabecera limpia (titular_id = Titular del crédito, deudor_id = Deudor)
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar` (
                     `id` mediumint(9) NOT NULL AUTO_INCREMENT,
-                    `medico_id` bigint(20) NOT NULL,
-                    `paciente_id` bigint(20) NOT NULL,
+                    `titular_id` bigint(20) NOT NULL DEFAULT 0,
+                    `deudor_id` bigint(20) NOT NULL DEFAULT 0,
                     `cita_id` mediumint(9) DEFAULT NULL,
                     `servicio_id` mediumint(9) DEFAULT NULL,
-                    `fecha` date DEFAULT NULL,
-                    `fecha_credito` date DEFAULT NULL,
-                    `descripcion` varchar(500) NOT NULL DEFAULT '',
-                    `fecha_vencimiento` date DEFAULT NULL,
+                    `origen` varchar(20) NOT NULL DEFAULT 'portal',
+                    `descripcion` varchar(255) NOT NULL DEFAULT '',
+                    `fecha_credito` date NOT NULL,
+                    `fecha_vencimiento` date NOT NULL,
                     `cantidad_cuotas` int(3) NOT NULL DEFAULT 1,
-                    `cuotas_semanales` int(3) NOT NULL DEFAULT 1,
                     `cuotas_pagadas` int(3) NOT NULL DEFAULT 0,
-                    `monto_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
                     `frecuencia_cuotas` varchar(20) NOT NULL DEFAULT 'semanal',
-                    `debe` decimal(12,2) NOT NULL DEFAULT 0.00,
                     `debe_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `haber` decimal(12,2) NOT NULL DEFAULT 0.00,
                     `haber_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `saldo` decimal(12,2) NOT NULL DEFAULT 0.00,
                     `saldo_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `debe_bs` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `haber_bs` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `saldo_bs` decimal(12,2) NOT NULL DEFAULT 0.00,
-                    `tasa_bcv` decimal(10,4) NOT NULL DEFAULT 1.0000,
                     `estado` varchar(20) NOT NULL DEFAULT 'pendiente',
-                    `fecha_creacion` datetime DEFAULT CURRENT_TIMESTAMP,
+                    `fecha_creacion` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (`id`),
-                    INDEX `idx_cxc_medico_fecha` (`medico_id`, `fecha`),
-                    INDEX `idx_cxc_paciente` (`paciente_id`),
+                    INDEX `idx_cxc_titular_estado` (`titular_id`, `estado`),
+                    INDEX `idx_cxc_deudor` (`deudor_id`),
+                    INDEX `idx_cxc_cita` (`cita_id`),
                     INDEX `idx_cxc_vencimiento` (`fecha_vencimiento`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             ");
 
-            $colsExtraCxc = [
-                'servicio_id'       => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `servicio_id` mediumint(9) DEFAULT NULL",
-                'fecha'             => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `fecha` date DEFAULT NULL",
-                'fecha_credito'     => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `fecha_credito` date DEFAULT NULL",
-                'cantidad_cuotas'   => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `cantidad_cuotas` int(3) NOT NULL DEFAULT 1",
-                'cuotas_semanales'  => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `cuotas_semanales` int(3) NOT NULL DEFAULT 1",
-                'cuotas_pagadas'    => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `cuotas_pagadas` int(3) NOT NULL DEFAULT 0",
-                'monto_cuota_usd'   => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `monto_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'frecuencia_cuotas' => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `frecuencia_cuotas` varchar(20) NOT NULL DEFAULT 'semanal'",
-                'debe'              => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `debe` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'debe_usd'          => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `debe_usd` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'haber'             => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `haber` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'haber_usd'         => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `haber_usd` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'saldo'             => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `saldo` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'saldo_usd'         => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `saldo_usd` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'debe_bs'           => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `debe_bs` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'haber_bs'          => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `haber_bs` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'saldo_bs'          => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `saldo_bs` decimal(12,2) NOT NULL DEFAULT 0.00",
-                'tasa_bcv'          => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `tasa_bcv` decimal(10,4) NOT NULL DEFAULT 1.0000",
-            ];
-
-            foreach ($colsExtraCxc as $col => $alterSql) {
-                $chk = $pdo->prepare("
-                    SELECT COUNT(*)
-                    FROM INFORMATION_SCHEMA.COLUMNS
-                    WHERE TABLE_SCHEMA = DATABASE()
-                      AND TABLE_NAME = 'gm_cuentas_por_cobrar'
-                      AND COLUMN_NAME = :c
-                ");
-                $chk->execute([':c' => $col]);
-                if ((int)$chk->fetchColumn() === 0) {
-                    $pdo->exec($alterSql);
-                }
-            }
+            // Tabla detalle de cuotas individuales por cuenta por cobrar
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar_cuotas` (
+                    `id` mediumint(9) NOT NULL AUTO_INCREMENT,
+                    `cuenta_id` mediumint(9) NOT NULL,
+                    `titular_id` bigint(20) NOT NULL DEFAULT 0,
+                    `deudor_id` bigint(20) NOT NULL DEFAULT 0,
+                    `numero_cuota` int(3) NOT NULL DEFAULT 1,
+                    `total_cuotas` int(3) NOT NULL DEFAULT 1,
+                    `fecha_vencimiento` date NOT NULL,
+                    `monto_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+                    `monto_pagado_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+                    `saldo_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+                    `estado` varchar(20) NOT NULL DEFAULT 'pendiente',
+                    `fecha_pago` date DEFAULT NULL,
+                    `pago_cuota_id` mediumint(9) DEFAULT NULL,
+                    PRIMARY KEY (`id`),
+                    UNIQUE KEY `uq_cuenta_num_cuota` (`cuenta_id`, `numero_cuota`),
+                    INDEX `idx_cuotas_titular_venc` (`titular_id`, `estado`, `fecha_vencimiento`),
+                    INDEX `idx_cuotas_deudor` (`deudor_id`, `estado`),
+                    CONSTRAINT `fk_cxc_cuotas_cabecera`
+                        FOREIGN KEY (`cuenta_id`) REFERENCES `gm_cuentas_por_cobrar` (`id`)
+                        ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            ");
 
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS `gm_pagos_cuotas` (
