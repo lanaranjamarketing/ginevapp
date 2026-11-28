@@ -4,6 +4,7 @@ namespace App\Controllers;
 use App\Config\Database;
 use PDO;
 use Exception;
+use Throwable;
 
 class BiolinkController {
 
@@ -67,7 +68,7 @@ class BiolinkController {
                         }
                     }
                 }
-            } catch (Exception $_) {}
+            } catch (Throwable $_) {}
         }
         return 1.0;
     }
@@ -265,7 +266,7 @@ class BiolinkController {
                 }
             }
 
-            // 4. Servicios activos (incluyendo permite_financiamiento, cantidad_cuotas y frecuencia_cuotas)
+            // 4. Servicios activos
             $colsSrv = self::columnasTabla($pdo, 'gm_servicios');
             $whereEstado = in_array('estado', $colsSrv, true)
                 ? "AND (estado = 'activo' OR estado IS NULL OR estado = '')"
@@ -347,7 +348,7 @@ class BiolinkController {
                 ]
             ], JSON_UNESCAPED_UNICODE);
 
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             http_response_code(500);
             echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
         }
@@ -452,7 +453,7 @@ class BiolinkController {
                     "paciente"   => null
                 ], JSON_UNESCAPED_UNICODE);
             }
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             http_response_code(500);
             echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
         }
@@ -599,6 +600,15 @@ class BiolinkController {
     }
 
     /**
+     * IMPORTANTE: Asegura tablas/columnas DDL ANTES de abrir la transacción PDO.
+     */
+    private static function asegurarEsquemasAntesDeTransaccion(PDO $pdo): void {
+        if (class_exists(FinanzaServicioController::class)) {
+            FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
+        }
+    }
+
+    /**
      * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId),
      * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas (Cuota 1 = hoy, intermedias = semanal,
      * Última cuota = día de la consulta $fechaCita) y asienta la 1ra cuota en el 'debe' de gm_finanzas.
@@ -616,10 +626,6 @@ class BiolinkController {
         $montoFinanciadoTotal = round(floatval($input['monto_financiado_usd'] ?? 0), 2);
         if (!$esFinanciado && $montoFinanciadoTotal <= 0) {
             return [];
-        }
-
-        if (class_exists(FinanzaServicioController::class)) {
-            FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
         }
 
         $tasaBcv = self::obtenerTasaBcvActual($pdo);
@@ -642,10 +648,12 @@ class BiolinkController {
         $planes = [];
         foreach ($detalleFin as $item) {
             if (!is_array($item)) continue;
-            $itemFin = !empty($item['financiado']) || (strtolower((string)($item['modalidad_pago'] ?? '')) === 'financiado');
-            $precioItem = round(floatval($item['precio_usd'] ?? $item['precio'] ?? 0), 2);
+            $itemFin = !empty($item['financiado'])
+                || (strtolower((string)($item['modalidad_pago'] ?? '')) === 'financiado')
+                || (intval($item['cuotas'] ?? $item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 0) > 1);
+            $precioItem = round(floatval($item['total_usd'] ?? $item['precio_usd'] ?? $item['precio'] ?? 0), 2);
             if ($itemFin && $precioItem > 0) {
-                $numCuotas = max(1, intval($item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 1));
+                $numCuotas = max(1, intval($item['cuotas'] ?? $item['cuotas_semanales'] ?? $item['cantidad_cuotas'] ?? 1));
                 $frec = trim((string)($item['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
                 $srvId = intval($item['servicio_id'] ?? $item['id'] ?? 0);
                 $planes[] = [
@@ -736,7 +744,7 @@ class BiolinkController {
                     ':saldo_bs' => $nuevoSaldoBs,
                     ':tasa'     => $tasaBcv,
                 ]);
-            } catch (Exception $_) {}
+            } catch (Throwable $_) {}
         }
 
         return $cxcIds;
@@ -746,6 +754,7 @@ class BiolinkController {
      * POST /api/publico/biolink/agendar
      */
     public static function agendarCita(array $input) {
+        $pdo = null;
         try {
             $medicoId      = intval($input['medico_id'] ?? 0);
             $calendarioId  = intval($input['calendario_id'] ?? 0);
@@ -757,7 +766,21 @@ class BiolinkController {
             $modalidad     = trim((string)($input['modalidad'] ?? 'bloques'));
             $procedimiento = trim((string)($input['procedimiento'] ?? ''));
             $motivoRaw     = trim((string)($input['motivo'] ?? ''));
-            $motivo        = $procedimiento !== ''
+
+            // Si no llegó 'procedimiento' pero sí el arreglo 'servicios', armamos el resumen automáticamente
+            if ($procedimiento === '' && !empty($input['servicios']) && is_array($input['servicios'])) {
+                $nombresSrv = [];
+                foreach ($input['servicios'] as $srvItem) {
+                    if (is_array($srvItem) && !empty($srvItem['nombre'])) {
+                        $nombresSrv[] = trim((string)$srvItem['nombre']);
+                    }
+                }
+                if (!empty($nombresSrv)) {
+                    $procedimiento = implode(' + ', $nombresSrv);
+                }
+            }
+
+            $motivo = $procedimiento !== ''
                 ? ($motivoRaw !== '' ? "$procedimiento — $motivoRaw" : $procedimiento)
                 : ($motivoRaw !== '' ? $motivoRaw : 'Cita agendada desde BioLink');
 
@@ -793,6 +816,12 @@ class BiolinkController {
             }
 
             $pdo = Database::conectar();
+
+            // 1. Ejecutar cualquier DDL (CREATE/ALTER TABLE) ANTES de beginTransaction()
+            //    para evitar el auto-commit implícito de MySQL que provoca "There is no active transaction"
+            self::asegurarEsquemasAntesDeTransaccion($pdo);
+
+            // 2. Iniciar transacción DML
             $pdo->beginTransaction();
 
             $pacInfo = self::obtenerOCrearPaciente($pdo, $input, $medicoId);
@@ -860,19 +889,40 @@ class BiolinkController {
 
             $cxcIds = self::registrarCuentasPorCobrarFinanciamiento($pdo, $medicoId, $pacienteId, $citaId, $fechaCitaNorm, $pacInfo, $input);
 
-            $pdo->commit();
+            if ($pdo->inTransaction()) {
+                $pdo->commit();
+            }
+
+            // Consultar el cronograma de cuotas generado para devolverlo en el comprobante
+            $cuotasGeneradas = [];
+            if (!empty($cxcIds)) {
+                try {
+                    $phCxc = implode(',', array_fill(0, count($cxcIds), '?'));
+                    $stmtCuotas = $pdo->prepare("
+                        SELECT numero_cuota, total_cuotas, fecha_vencimiento, monto_usd, estado
+                        FROM gm_cuentas_por_cobrar_cuotas
+                        WHERE cuenta_id IN ($phCxc)
+                        ORDER BY numero_cuota ASC
+                    ");
+                    $stmtCuotas->execute($cxcIds);
+                    $cuotasGeneradas = $stmtCuotas->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                } catch (Throwable $_) {}
+            }
 
             echo json_encode([
-                "status"           => "success",
-                "mensaje"          => "¡Cita reservada exitosamente! Te esperamos en consulta.",
-                "cita_id"          => $citaId,
-                "paciente_id"      => $pacienteId,
-                "cxc_ids"          => $cxcIds,
-                "permite_cancelar" => !$esFinanciado,
+                "status"               => "success",
+                "mensaje"              => "¡Cita reservada exitosamente! Te esperamos en consulta.",
+                "cita_id"              => $citaId,
+                "paciente_id"          => $pacienteId,
+                "cxc_ids"              => $cxcIds,
+                "tiene_financiamiento" => $esFinanciado,
+                "es_financiado"        => $esFinanciado ? 1 : 0,
+                "cuotas"               => $cuotasGeneradas,
+                "permite_cancelar"     => !$esFinanciado,
             ], JSON_UNESCAPED_UNICODE);
 
-        } catch (Exception $e) {
-            if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        } catch (Throwable $e) {
+            if ($pdo instanceof PDO && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             http_response_code(500);
@@ -1039,7 +1089,7 @@ class BiolinkController {
                 "pdf_url"           => $pdfUrl,
             ], JSON_UNESCAPED_UNICODE);
 
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             http_response_code(500);
             echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
         }
