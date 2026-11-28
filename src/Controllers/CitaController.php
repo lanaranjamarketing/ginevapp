@@ -219,8 +219,7 @@ class CitaController {
     }
 
     /**
-     * Desglosa los servicios seleccionados en una cita (desde el texto 'procedimiento',
-     * un arreglo 'servicios' o 'servicios_ids') y obtiene su precio real en gm_servicios.
+     * Desglosa los servicios seleccionados en una cita y obtiene su precio real en gm_servicios.
      */
     private static function resolverServiciosCita(PDO $pdo, int $medicoId, string $procedimiento, $serviciosInput = null, $serviciosIdsInput = null): array {
         $itemsNombres = [];
@@ -416,6 +415,29 @@ class CitaController {
     }
 
     /**
+     * Verifica si una cita tiene financiamiento asociado (en gm_citas o en gm_cuentas_por_cobrar).
+     */
+    private static function citaTieneFinanciamiento(PDO $pdo, array $citaRow): bool {
+        if ((float)($citaRow['monto_financiado_usd'] ?? 0) > 0.009) {
+            return true;
+        }
+        if ((int)($citaRow['cuotas_semanales'] ?? 0) > 0) {
+            return true;
+        }
+        $cid = (int)($citaRow['id'] ?? 0);
+        if ($cid > 0) {
+            try {
+                $stmt = $pdo->prepare("SELECT COUNT(*) FROM gm_cuentas_por_cobrar WHERE cita_id = :cid");
+                $stmt->execute([':cid' => $cid]);
+                if ((int)$stmt->fetchColumn() > 0) {
+                    return true;
+                }
+            } catch (Exception $_) {}
+        }
+        return false;
+    }
+
+    /**
      * GET /api/citas?medico_id=X&paciente_id=Y&fecha=YYYY-MM-DD
      */
     public static function listar() {
@@ -558,6 +580,7 @@ class CitaController {
                     $tiempoEstimadoMin = (int)round($tiempoConsultaActualMin + ($enEsperaDelante * $promMin));
                 }
 
+                $esFinanciada                  = ((float)($cita['monto_financiado_usd'] ?? 0) > 0.009) || ((int)($cita['cuotas_semanales'] ?? 0) > 0);
                 $montoFormateado               = number_format($montoGuardado, 2, '.', '');
                 $cita['servicios']             = $resServicios['servicios'];
                 $cita['total_usd']             = $montoFormateado;
@@ -566,6 +589,9 @@ class CitaController {
                 $cita['monto_contado_usd']     = number_format((float)($cita['monto_contado_usd'] ?? $montoGuardado), 2, '.', '');
                 $cita['monto_financiado_usd']  = number_format((float)($cita['monto_financiado_usd'] ?? 0), 2, '.', '');
                 $cita['cuotas_semanales']      = (int)($cita['cuotas_semanales'] ?? 0);
+                $cita['es_financiada']         = $esFinanciada ? 1 : 0;
+                $cita['permite_cancelar']      = !$esFinanciada;
+                $cita['permite_reprogramar']   = true;
                 $cita['numero_llegada']        = (int)($cita['numero_llegada'] ?? 0);
                 $cita['tipo_cita']             = trim((string)($cita['tipo_cita'] ?? 'Hora Programada'));
                 $cita['promedio_atencion_min'] = (int)round($promMin);
@@ -588,9 +614,10 @@ class CitaController {
 
     /**
      * POST /api/citas
-     * Agenda una nueva cita detectando automáticamente si el día es por Orden de Llegada,
-     * validando la fecha mínima según cuotas semanales financiadas y registrando en
-     * gm_cuentas_por_cobrar (Cabecera) + gm_cuentas_por_cobrar_cuotas (Detalle) + primera cuota en 'debe' de gm_finanzas.
+     * Reglas de financiamiento unificadas:
+     *  - Cuota #1: se paga el mismo día que se agenda la cita.
+     *  - Cuotas intermedias: cada semana desde la creación.
+     *  - Última cuota: se paga el día de asistencia a la consulta ($fechaCitaNorm).
      */
     public static function crear($input) {
         try {
@@ -682,16 +709,17 @@ class CitaController {
             $montoFinanciado = (float)$finData['monto_financiado_usd'];
             $montoContado    = (float)$finData['monto_contado_usd'];
 
-            // Validación de fecha mínima según cuotas semanales financiadas
+            // Cuota 1 = hoy (día 0), las intermedias cada semana, y la última (N) el día de la consulta
             $hoyStr = date('Y-m-d');
             $fechaMinimaStr = $hoyStr;
-            if ($montoFinanciado > 0 && $cuotasSemanales > 0) {
-                $fechaMinimaStr = date('Y-m-d', strtotime('+' . ($cuotasSemanales * 7) . ' days'));
+            if ($montoFinanciado > 0 && $cuotasSemanales > 1) {
+                $diasMinimos = ($cuotasSemanales - 1) * 7;
+                $fechaMinimaStr = date('Y-m-d', strtotime("+{$diasMinimos} days"));
                 if ($fechaCitaNorm < $fechaMinimaStr) {
                     http_response_code(422);
                     echo json_encode([
                         "status"           => "error",
-                        "mensaje"          => "Para un financiamiento de {$cuotasSemanales} cuota(s) semanal(es), la fecha mínima de la cita es {$fechaMinimaStr}.",
+                        "mensaje"          => "Con {$cuotasSemanales} cuotas (1ra hoy y las siguientes cada semana), la fecha mínima de la consulta es {$fechaMinimaStr} para pagar la última cuota el día de la cita.",
                         "fecha_minima"     => $fechaMinimaStr,
                         "cuotas_semanales" => $cuotasSemanales
                     ], JSON_UNESCAPED_UNICODE);
@@ -779,7 +807,6 @@ class CitaController {
             $finanzaId = null;
             $primeraCuotaUsd = 0.00;
 
-            // Si hay monto financiado, crear Cabecera + Detalle de cuotas y asentar la 1ra cuota en 'debe' de gm_finanzas
             if ($montoFinanciado > 0 && $cuotasSemanales > 0) {
                 $primeraCuotaUsd = round($montoFinanciado / $cuotasSemanales, 2);
                 $fechaCredito = !empty($input['fecha_credito'])
@@ -807,6 +834,7 @@ class CitaController {
                         'origen'            => 'portal',
                         'descripcion'       => $descCxc,
                         'fecha_credito'     => $fechaCredito,
+                        'fecha_cita'        => $fechaCitaNorm,
                         'cantidad_cuotas'   => $cuotasSemanales,
                         'frecuencia_cuotas' => 'semanal',
                         'debe_usd'          => $montoFinanciado,
@@ -871,7 +899,8 @@ class CitaController {
                 "monto_financiado_usd" => number_format($montoFinanciado, 2, '.', ''),
                 "cuotas_semanales"     => $cuotasSemanales,
                 "primera_cuota_usd"    => number_format($primeraCuotaUsd, 2, '.', ''),
-                "fecha_minima_cita"    => $fechaMinimaStr
+                "fecha_minima_cita"    => $fechaMinimaStr,
+                "permite_cancelar"     => !($montoFinanciado > 0)
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -885,6 +914,8 @@ class CitaController {
 
     /**
      * PUT /api/citas
+     * Las citas con financiamiento NO pueden ser canceladas por el paciente (no admite reembolso);
+     * solo puede reprogramar la fecha de la cita, lo cual actualiza el vencimiento de la última cuota.
      */
     public static function actualizar($input) {
         try {
@@ -908,12 +939,27 @@ class CitaController {
                 return;
             }
 
+            $esFinanciada = self::citaTieneFinanciamiento($pdo, $citaActual);
+
             $campos = [];
             $params = [':id' => $citaId];
             $nuevoEstado = '';
 
             if (!empty($input['estado_cita'])) {
                 $nuevoEstado = trim((string)$input['estado_cita']);
+                $estadoLowerCheck = strtolower($nuevoEstado);
+
+                // Bloquear cancelación en citas financiadas (no admite reembolso)
+                if ($estadoLowerCheck === 'cancelada' && $esFinanciada) {
+                    http_response_code(403);
+                    echo json_encode([
+                        "status"  => "error",
+                        "codigo"  => "CITA_FINANCIADA_NO_CANCELABLE",
+                        "mensaje" => "Las citas con servicios financiados no se pueden cancelar ya que no admiten reembolso de dinero. Puede modificar la fecha de su cita."
+                    ], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+
                 $campos[] = "estado_cita = :estado";
                 $params[':estado'] = $nuevoEstado;
 
@@ -929,10 +975,41 @@ class CitaController {
                 }
             }
 
+            $nuevaFechaNorm = null;
             if (!empty($input['fecha_cita'])) {
+                $tsNueva = strtotime(trim((string)$input['fecha_cita']));
+                if ($tsNueva === false) {
+                    http_response_code(400);
+                    echo json_encode(["status" => "error", "mensaje" => "La nueva fecha de la cita no es válida."], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+                $nuevaFechaNorm = date('Y-m-d', $tsNueva);
+
+                // Si es financiada, validar que la nueva fecha no sea anterior al vencimiento de las cuotas previas
+                if ($esFinanciada) {
+                    $cuotasFin = max(1, (int)($citaActual['cuotas_semanales'] ?? 1));
+                    $fechaCreacionCita = !empty($citaActual['created_at'])
+                        ? date('Y-m-d', strtotime((string)$citaActual['created_at']))
+                        : date('Y-m-d');
+                    if ($cuotasFin > 1) {
+                        $diasMin = ($cuotasFin - 1) * 7;
+                        $minReprog = date('Y-m-d', strtotime($fechaCreacionCita . " +{$diasMin} days"));
+                        if ($nuevaFechaNorm < $minReprog) {
+                            http_response_code(422);
+                            echo json_encode([
+                                "status"       => "error",
+                                "mensaje"      => "La nueva fecha de consulta debe ser igual o posterior al {$minReprog} para cubrir las {$cuotasFin} cuotas semanales.",
+                                "fecha_minima" => $minReprog
+                            ], JSON_UNESCAPED_UNICODE);
+                            return;
+                        }
+                    }
+                }
+
                 $campos[] = "fecha_cita = :fecha";
-                $params[':fecha'] = trim($input['fecha_cita']);
+                $params[':fecha'] = $nuevaFechaNorm;
             }
+
             if (!empty($input['hora_cita'])) {
                 $horaNorm = strlen($input['hora_cita']) === 5 ? $input['hora_cita'] . ':00' : $input['hora_cita'];
                 $campos[] = "hora_cita = :hora";
@@ -966,6 +1043,11 @@ class CitaController {
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
 
+            // Si se modificó la fecha de una cita financiada, actualizar la fecha de la última cuota
+            if ($nuevaFechaNorm !== null && $esFinanciada && class_exists(CuentasPorCobrarController::class)) {
+                CuentasPorCobrarController::actualizarFechaConsultaCita($pdo, $citaId, $nuevaFechaNorm);
+            }
+
             $estadoLower = strtolower($nuevoEstado);
             if ($estadoLower === 'en_consulta') {
                 self::registrarInicioTiempoAtencion(
@@ -980,7 +1062,9 @@ class CitaController {
 
             echo json_encode([
                 "status"  => "success",
-                "mensaje" => "Cita actualizada correctamente."
+                "mensaje" => $nuevaFechaNorm !== null && $esFinanciada
+                    ? "Fecha de cita reprogramada correctamente y actualizada en su plan de cuotas."
+                    : "Cita actualizada correctamente."
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {

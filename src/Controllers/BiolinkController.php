@@ -25,15 +25,12 @@ class BiolinkController {
 
     private static function normalizarWhatsapp(string $raw): string {
         $digitos = preg_replace('/\D/', '', $raw);
-        // Caso +5804143774011 -> 5804143774011 -> quitar el 0 tras 58 -> 584143774011
         if (strpos($digitos, '580') === 0 && strlen($digitos) >= 12) {
             return '58' . substr($digitos, 3);
         }
-        // Caso local 04143774011 -> 584143774011
         if (strlen($digitos) === 11 && strpos($digitos, '0') === 0) {
             return '58' . substr($digitos, 1);
         }
-        // Caso local 4143774011 -> 584143774011
         if (strlen($digitos) === 10 && strpos($digitos, '4') === 0) {
             return '58' . $digitos;
         }
@@ -390,7 +387,6 @@ class BiolinkController {
                 $stmtAmbos->execute($params);
                 $pac = $stmtAmbos->fetch(PDO::FETCH_ASSOC);
 
-                // Respaldo por últimos 10 dígitos del WhatsApp si estaba guardado sin código de país
                 if (!$pac && strlen($whatsapp) >= 10) {
                     $ultimos10 = substr($whatsapp, -10);
                     $sql2 = "
@@ -604,14 +600,15 @@ class BiolinkController {
 
     /**
      * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId),
-     * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas y asienta la 1ra cuota
-     * en el 'debe' de gm_finanzas.
+     * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas (Cuota 1 = hoy, intermedias = semanal,
+     * Última cuota = día de la consulta $fechaCita) y asienta la 1ra cuota en el 'debe' de gm_finanzas.
      */
     private static function registrarCuentasPorCobrarFinanciamiento(
         PDO $pdo,
         int $medicoId,
         int $pacienteId,
         int $citaId,
+        string $fechaCita,
         array $pacInfo,
         array $input
     ): array {
@@ -642,7 +639,6 @@ class BiolinkController {
             $detalleFin = [];
         }
 
-        // Construir lista de planes financiados (uno por servicio financiado o un plan global)
         $planes = [];
         foreach ($detalleFin as $item) {
             if (!is_array($item)) continue;
@@ -690,6 +686,7 @@ class BiolinkController {
                     'origen'            => 'biolink',
                     'descripcion'       => $descCxc,
                     'fecha_credito'     => $fechaBase,
+                    'fecha_cita'        => $fechaCita,
                     'cantidad_cuotas'   => $numCuotas,
                     'frecuencia_cuotas' => $plan['frecuencia'],
                     'debe_usd'          => $montoTotal,
@@ -770,6 +767,31 @@ class BiolinkController {
                 return;
             }
 
+            $tsFechaCita = strtotime($fechaCita);
+            if ($tsFechaCita === false) {
+                http_response_code(400);
+                echo json_encode(["status" => "error", "mensaje" => "La fecha de la cita no es válida."], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+            $fechaCitaNorm = date('Y-m-d', $tsFechaCita);
+
+            // Validar fecha mínima según cuotas (Cuota 1 = hoy, última cuota N = día de la consulta)
+            $esFinanciado = intval($input['es_financiado'] ?? 0) === 1 || floatval($input['monto_financiado_usd'] ?? 0) > 0;
+            $cuotasSemanales = max(0, intval($input['cuotas_semanales'] ?? $input['cantidad_cuotas'] ?? 0));
+            if ($esFinanciado && $cuotasSemanales > 1) {
+                $diasMin = ($cuotasSemanales - 1) * 7;
+                $fechaMinimaStr = date('Y-m-d', strtotime("+{$diasMin} days"));
+                if ($fechaCitaNorm < $fechaMinimaStr) {
+                    http_response_code(422);
+                    echo json_encode([
+                        "status"       => "error",
+                        "mensaje"      => "Con {$cuotasSemanales} cuotas (1ra hoy y las siguientes cada semana), la fecha mínima de la consulta es {$fechaMinimaStr} para pagar la última cuota el día de la cita.",
+                        "fecha_minima" => $fechaMinimaStr,
+                    ], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+            }
+
             $pdo = Database::conectar();
             $pdo->beginTransaction();
 
@@ -778,7 +800,7 @@ class BiolinkController {
 
             $colsCita = self::columnasTabla($pdo, 'gm_citas');
             $campos = ['medico_id', 'paciente_id', 'fecha_cita', 'hora_cita', 'estado_cita'];
-            $valores = [$medicoId, $pacienteId, $fechaCita, $horaCita, 'reservada'];
+            $valores = [$medicoId, $pacienteId, $fechaCitaNorm, $horaCita, 'reservada'];
 
             if ($calendarioId > 0 && in_array('calendario_id', $colsCita, true)) {
                 $campos[] = 'calendario_id';
@@ -827,7 +849,7 @@ class BiolinkController {
             }
             if (in_array('es_financiado', $colsCita, true)) {
                 $campos[] = 'es_financiado';
-                $valores[] = intval($input['es_financiado'] ?? 0);
+                $valores[] = $esFinanciado ? 1 : 0;
             }
 
             $colsSql = implode(', ', $campos);
@@ -836,17 +858,17 @@ class BiolinkController {
             $stmtCita->execute($valores);
             $citaId = intval($pdo->lastInsertId());
 
-            // Si la cita tiene financiamiento, crear Cabecera + Detalle de cuotas en Cuentas por Cobrar
-            $cxcIds = self::registrarCuentasPorCobrarFinanciamiento($pdo, $medicoId, $pacienteId, $citaId, $pacInfo, $input);
+            $cxcIds = self::registrarCuentasPorCobrarFinanciamiento($pdo, $medicoId, $pacienteId, $citaId, $fechaCitaNorm, $pacInfo, $input);
 
             $pdo->commit();
 
             echo json_encode([
-                "status"      => "success",
-                "mensaje"     => "¡Cita reservada exitosamente! Te esperamos en consulta.",
-                "cita_id"     => $citaId,
-                "paciente_id" => $pacienteId,
-                "cxc_ids"     => $cxcIds,
+                "status"           => "success",
+                "mensaje"          => "¡Cita reservada exitosamente! Te esperamos en consulta.",
+                "cita_id"          => $citaId,
+                "paciente_id"      => $pacienteId,
+                "cxc_ids"          => $cxcIds,
+                "permite_cancelar" => !$esFinanciado,
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -879,13 +901,11 @@ class BiolinkController {
             $pacInfo = self::obtenerOCrearPaciente($pdo, $input, $medicoId);
             $pacienteId = $pacInfo['paciente_id'];
 
-            // Obtener tasa BCV actual si existe
             $tasaBcv = self::obtenerTasaBcvActual($pdo);
 
             $idsLimpios = array_values(array_filter(array_map('intval', $serviciosIds), fn($v) => $v > 0));
             $placeholders = implode(',', array_fill(0, count($idsLimpios), '?'));
 
-            // Filtrar estrictamente servicios de contado (sin financiamiento y 1 cuota)
             $colsSrv = self::columnasTabla($pdo, 'gm_servicios');
             $filtroFin = in_array('permite_financiamiento', $colsSrv, true)
                 ? "AND COALESCE(permite_financiamiento, 0) = 0"
@@ -929,7 +949,6 @@ class BiolinkController {
             }
             $totalBs = round($totalUsd * $tasaBcv, 2);
 
-            // Correlativo de presupuesto del médico
             $colsPres = self::columnasTabla($pdo, 'gm_presupuestos');
             $stmtCorr = $pdo->prepare("SELECT COUNT(*) AS cnt FROM gm_presupuestos WHERE medico_id = ?");
             $stmtCorr->execute([$medicoId]);

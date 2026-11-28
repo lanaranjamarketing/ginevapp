@@ -76,7 +76,10 @@ class CuentasPorCobrarController {
     /**
      * Crea una cuenta por cobrar en cabecera (gm_cuentas_por_cobrar) junto con
      * sus cuotas individuales en detalle (gm_cuentas_por_cobrar_cuotas).
-     * Reutilizable desde CitaController, BiolinkController o creación manual.
+     * Regla de vencimientos:
+     *  - Cuota 1: mismo día de creación/agendamiento ($fechaCredito).
+     *  - Cuotas intermedias (2 .. N-1): cada semana ($diasPaso) desde $fechaCredito.
+     *  - Última cuota (N): día de asistencia a la consulta ($fechaCita), si está definida.
      */
     public static function crearCuentaPorCobrarConCuotas(PDO $pdo, array $datos): int {
         $titularId    = (int)($datos['titular_id'] ?? $datos['medico_id'] ?? 0);
@@ -86,6 +89,7 @@ class CuentasPorCobrarController {
         $origen       = trim((string)($datos['origen'] ?? 'portal')) ?: 'portal';
         $descripcion  = trim((string)($datos['descripcion'] ?? 'Servicio financiado'));
         $fechaCredito = !empty($datos['fecha_credito']) ? substr(trim((string)$datos['fecha_credito']), 0, 10) : date('Y-m-d');
+        $fechaCita    = !empty($datos['fecha_cita']) ? substr(trim((string)$datos['fecha_cita']), 0, 10) : '';
         $numCuotas    = max(1, (int)($datos['cantidad_cuotas'] ?? 1));
         $frecuencia   = trim((string)($datos['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
         $debeUsd      = round((float)($datos['debe_usd'] ?? 0), 2);
@@ -109,8 +113,18 @@ class CuentasPorCobrarController {
             $montoCuota = ($i === $numCuotas)
                 ? round(max(0.0, $debeUsd - ($cuotaBase * ($numCuotas - 1))), 2)
                 : $cuotaBase;
-            $offsetDias = ($i - 1) * $diasPaso;
-            $fechaVenc  = date('Y-m-d', strtotime($fechaCredito . " +{$offsetDias} days"));
+
+            if ($i === 1) {
+                // 1ra cuota: se paga el mismo día que se crea/agenda la cita
+                $fechaVenc = $fechaCredito;
+            } elseif ($i === $numCuotas && $fechaCita !== '' && strtotime($fechaCita) !== false) {
+                // Última cuota: se paga el día de asistencia a la consulta
+                $fechaVenc = date('Y-m-d', strtotime($fechaCita));
+            } else {
+                // Cuotas intermedias: cada semana desde la creación
+                $offsetDias = ($i - 1) * $diasPaso;
+                $fechaVenc  = date('Y-m-d', strtotime($fechaCredito . " +{$offsetDias} days"));
+            }
 
             $pagadoEsta = 0.00;
             if ($abonadoRest > 0) {
@@ -209,6 +223,56 @@ class CuentasPorCobrarController {
     }
 
     /**
+     * Sincroniza la fecha de vencimiento de la última cuota (día de consulta)
+     * cuando el paciente o médico modifica la fecha de una cita financiada.
+     */
+    public static function actualizarFechaConsultaCita(PDO $pdo, int $citaId, string $nuevaFechaCita): void {
+        if ($citaId <= 0 || trim($nuevaFechaCita) === '') {
+            return;
+        }
+        $fechaNorm = date('Y-m-d', strtotime($nuevaFechaCita));
+
+        $stmtCxc = $pdo->prepare("SELECT id, cantidad_cuotas FROM gm_cuentas_por_cobrar WHERE cita_id = :cid");
+        $stmtCxc->execute([':cid' => $citaId]);
+        $cuentas = $stmtCxc->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($cuentas as $cxc) {
+            $cuentaId  = (int)$cxc['id'];
+            $numUltima = max(1, (int)$cxc['cantidad_cuotas']);
+
+            // Actualizar la última cuota si aún no ha sido pagada
+            $updUlt = $pdo->prepare("
+                UPDATE gm_cuentas_por_cobrar_cuotas
+                SET fecha_vencimiento = :fvenc
+                WHERE cuenta_id = :cid
+                  AND numero_cuota = :num
+                  AND estado != 'pagada'
+            ");
+            $updUlt->execute([
+                ':fvenc' => $fechaNorm,
+                ':cid'   => $cuentaId,
+                ':num'   => $numUltima,
+            ]);
+
+            // Recalcular la próxima fecha de vencimiento de la cabecera
+            $stmtProx = $pdo->prepare("
+                SELECT fecha_vencimiento
+                FROM gm_cuentas_por_cobrar_cuotas
+                WHERE cuenta_id = :cid AND estado != 'pagada'
+                ORDER BY numero_cuota ASC
+                LIMIT 1
+            ");
+            $stmtProx->execute([':cid' => $cuentaId]);
+            $proxVenc = $stmtProx->fetchColumn();
+
+            if ($proxVenc) {
+                $pdo->prepare("UPDATE gm_cuentas_por_cobrar SET fecha_vencimiento = :fv WHERE id = :id")
+                    ->execute([':fv' => $proxVenc, ':id' => $cuentaId]);
+            }
+        }
+    }
+
+    /**
      * Aplica un abono aprobado en USD sobre las cuotas detalle (FIFO) y sincroniza
      * cuotas_pagadas y fecha_vencimiento en gm_cuentas_por_cobrar.
      */
@@ -234,7 +298,6 @@ class CuentasPorCobrarController {
             return ['cuotas_pagadas' => 0, 'proxima_vencimiento' => $fechaPago];
         }
 
-        // Si el paciente reportó una cuota específica, priorizarla primero antes del resto en orden FIFO
         $ordenIds = [];
         if ($cuotaPreferida !== null && $cuotaPreferida > 0) {
             foreach ($cuotas as $q) {
@@ -337,7 +400,6 @@ class CuentasPorCobrarController {
             }
         }
 
-        // Si por alguna razón no existieran filas en detalle, generar fallback en memoria
         if (empty($cuotasDetalle)) {
             $montoCuotaBase = round($debeUsd / $totalCuotas, 2);
             $fechaBaseStr   = !empty($cuenta['fecha_credito']) ? $cuenta['fecha_credito'] : date('Y-m-d');
@@ -407,10 +469,14 @@ class CuentasPorCobrarController {
                 ];
             }
 
+            $etiqueta = ($num === 1)
+                ? "Cuota 1 de {$tot} (Inicial)"
+                : (($num === $tot && $tot > 1) ? "Cuota {$num} de {$tot} (Día de consulta)" : "Cuota {$num} de {$tot}");
+
             $cronograma[] = [
                 'cuota_numero'      => $num,
                 'total_cuotas'      => $tot,
-                'semana_label'      => "Cuota {$num} de {$tot}",
+                'semana_label'      => $etiqueta,
                 'fecha_vencimiento' => $fechaVenc,
                 'monto_usd'         => $montoCobrarUsd,
                 'monto_nominal_usd' => $montoUsd,
