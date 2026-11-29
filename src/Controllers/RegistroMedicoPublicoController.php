@@ -76,7 +76,6 @@ class RegistroMedicoPublicoController {
         $primerGrupo = [$tokens[0]];
         $idx = 1;
 
-        // Si el primer token es una partícula (ej. "DE LA CRUZ"), agrupar hasta el primer sustantivo
         if (in_array(mb_strtoupper($tokens[0], 'UTF-8'), $particulas, true)) {
             while ($idx < count($tokens)) {
                 $primerGrupo[] = $tokens[$idx];
@@ -200,7 +199,6 @@ class RegistroMedicoPublicoController {
         $rawApe1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? $userData['apellido'] ?? ''));
         $rawApe2 = trim((string)($userData['apellido2'] ?? $userData['segundo_apellido'] ?? ''));
 
-        // Si el SACS envía ambos nombres juntos en nombre1 (ej. "HERIBERT MANUEL") y nombre2 vacío, dividirlos
         if ($rawNom2 === '' && strpos($rawNom1, ' ') !== false) {
             [$nombre1, $nombre2] = self::separarPrimeroYSegundo($rawNom1);
         } else {
@@ -208,7 +206,6 @@ class RegistroMedicoPublicoController {
             $nombre2 = $rawNom2;
         }
 
-        // Si el SACS envía ambos apellidos juntos en apellido1 (ej. "SAEZ RODRIGUEZ") y apellido2 vacío, dividirlos
         if ($rawApe2 === '' && strpos($rawApe1, ' ') !== false) {
             [$apellido1, $apellido2] = self::separarPrimeroYSegundo($rawApe1);
         } else {
@@ -519,6 +516,7 @@ class RegistroMedicoPublicoController {
             $email      = trim((string)($input['email'] ?? ''));
             $cedula     = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
 
+            // Resultado exacto: ej. codigo_pais="1", whatsapp="3477976771" -> "13477976771"
             $whatsappNorm = self::normalizarWhatsapp($codigoPais, $telefono);
             if (strlen($whatsappNorm) < 9) {
                 http_response_code(400);
@@ -551,54 +549,44 @@ class RegistroMedicoPublicoController {
             $enviado = false;
             $detalleError = '';
 
-            if (class_exists('\App\Controllers\AuthController') && method_exists('\App\Controllers\AuthController', 'enviarMensajeWhatsapp')) {
-                try {
-                    $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
-                    $enviado = (bool)\App\Controllers\AuthController::enviarMensajeWhatsapp($whatsappNorm, $mensajeWa);
-                } catch (Exception $e) {
-                    $detalleError = $e->getMessage();
+            $evo = self::obtenerConfigEvolution($pdo);
+            if ($evo['url'] !== '' && $evo['apikey'] !== '' && $evo['instance'] !== '') {
+                $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
+                $endpoint = $evo['url'] . '/message/sendText/' . rawurlencode($evo['instance']);
+
+                $ch = curl_init($endpoint);
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_POST           => true,
+                    CURLOPT_CONNECTTIMEOUT => 8,
+                    CURLOPT_TIMEOUT        => 15,
+                    CURLOPT_SSL_VERIFYPEER => false,
+                    CURLOPT_SSL_VERIFYHOST => false,
+                    CURLOPT_HTTPHEADER     => [
+                        'Content-Type: application/json',
+                        'apikey: ' . $evo['apikey']
+                    ],
+                    CURLOPT_POSTFIELDS     => json_encode([
+                        'number'  => $whatsappNorm,
+                        'text'    => $mensajeWa,
+                        'options' => ['delay' => 1000, 'presence' => 'composing']
+                    ], JSON_UNESCAPED_UNICODE)
+                ]);
+                $resWa  = curl_exec($ch);
+                $codeWa = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $errWa  = curl_error($ch);
+                curl_close($ch);
+
+                $enviado = ($resWa !== false && $codeWa >= 200 && $codeWa < 300);
+                if (!$enviado) {
+                    $detalleError = $errWa ?: "Evolution API HTTP {$codeWa}: " . substr((string)$resWa, 0, 150);
                 }
+            } else {
+                $detalleError = 'Variables EVOLUTION_API_URL, EVOLUTION_API_KEY o EVOLUTION_INSTANCE no configuradas.';
             }
 
             if (!$enviado) {
-                $evo = self::obtenerConfigEvolution($pdo);
-                if ($evo['url'] !== '' && $evo['apikey'] !== '' && $evo['instance'] !== '') {
-                    $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
-                    $endpoint = $evo['url'] . '/message/sendText/' . rawurlencode($evo['instance']);
-
-                    $ch = curl_init($endpoint);
-                    curl_setopt_array($ch, [
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_POST           => true,
-                        CURLOPT_TIMEOUT        => 18,
-                        CURLOPT_SSL_VERIFYPEER => false,
-                        CURLOPT_SSL_VERIFYHOST => false,
-                        CURLOPT_HTTPHEADER     => [
-                            'Content-Type: application/json',
-                            'apikey: ' . $evo['apikey']
-                        ],
-                        CURLOPT_POSTFIELDS     => json_encode([
-                            'number'  => $whatsappNorm,
-                            'text'    => $mensajeWa,
-                            'options' => ['delay' => 1000, 'presence' => 'composing']
-                        ], JSON_UNESCAPED_UNICODE)
-                    ]);
-                    $resWa  = curl_exec($ch);
-                    $codeWa = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    $errWa  = curl_error($ch);
-                    curl_close($ch);
-
-                    $enviado = ($resWa !== false && $codeWa >= 200 && $codeWa < 300);
-                    if (!$enviado) {
-                        $detalleError = $errWa ?: "Evolution API HTTP {$codeWa}";
-                    }
-                } else {
-                    $detalleError = 'Instancia de WhatsApp (Evolution API) no configurada en el servidor.';
-                }
-            }
-
-            if (!$enviado) {
-                http_response_code(502);
+                http_response_code(400);
                 echo json_encode([
                     "status"   => "error",
                     "whatsapp" => $whatsappNorm,
