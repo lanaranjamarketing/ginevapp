@@ -441,63 +441,63 @@ class RegistroMedicoPublicoController {
         }
     }
 
+    /**
+     * Lee directamente los campos evolution_url, evolution_instance y evolution_apikey
+     * desde la tabla gm_configuracion en MySQL (con respaldo en getenv).
+     */
     private static function obtenerConfigEvolution(PDO $pdo): array {
-        $url = trim((string)(getenv('EVOLUTION_API_URL') ?: getenv('EVO_URL') ?: ''));
-        $key = trim((string)(getenv('EVOLUTION_API_KEY') ?: getenv('EVO_APIKEY') ?: ''));
-        $inst = trim((string)(getenv('EVOLUTION_INSTANCE') ?: getenv('EVO_INSTANCE') ?: ''));
+        $url  = '';
+        $inst = '';
+        $key  = '';
 
-        $tablasCandidatas = ['gm_configuracion', 'gm_whatsapp_config', 'gm_ajustes', 'gm_opciones'];
-        foreach ($tablasCandidatas as $tabla) {
-            if ($url !== '' && $key !== '' && $inst !== '') {
-                break;
+        try {
+            $cols = $pdo->query("SHOW COLUMNS FROM `gm_configuracion`")->fetchAll(PDO::FETCH_COLUMN);
+
+            // Estructura clave / valor (AuthController)
+            if (in_array('clave', $cols, true) && in_array('valor', $cols, true)) {
+                $stmt = $pdo->query("
+                    SELECT `clave`, `valor`
+                    FROM `gm_configuracion`
+                    WHERE `clave` IN ('evolution_url', 'evolution_instance', 'evolution_apikey')
+                ");
+                $kv = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+                $url  = trim((string)($kv['evolution_url'] ?? ''));
+                $inst = trim((string)($kv['evolution_instance'] ?? ''));
+                $key  = trim((string)($kv['evolution_apikey'] ?? ''));
             }
-            try {
-                $existe = $pdo->query("SHOW TABLES LIKE '{$tabla}'")->fetchColumn();
-                if (!$existe) continue;
 
-                $row = $pdo->query("SELECT * FROM `{$tabla}` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            // Estructura por columnas directas (evolution_url, evolution_instance, evolution_apikey)
+            if ($url === '' || $inst === '' || $key === '') {
+                $row = $pdo->query("SELECT * FROM `gm_configuracion` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
                 if ($row) {
-                    foreach ($row as $k => $v) {
-                        $kl = strtolower((string)$k);
-                        $vs = trim((string)$v);
-                        if ($vs === '') continue;
-                        if ($url === '' && (strpos($kl, 'evolution_url') !== false || strpos($kl, 'evo_url') !== false || strpos($kl, 'evolution_api_url') !== false || (strpos($kl, 'url') !== false && strpos($vs, 'http') === 0))) {
-                            $url = $vs;
-                        }
-                        if ($key === '' && (strpos($kl, 'apikey') !== false || strpos($kl, 'api_key') !== false || strpos($kl, 'token') !== false)) {
-                            $key = $vs;
-                        }
-                        if ($inst === '' && (strpos($kl, 'instance') !== false || strpos($kl, 'instancia') !== false)) {
-                            $inst = $vs;
-                        }
+                    if ($url === '' && !empty($row['evolution_url'])) {
+                        $url = trim((string)$row['evolution_url']);
+                    }
+                    if ($inst === '' && !empty($row['evolution_instance'])) {
+                        $inst = trim((string)$row['evolution_instance']);
+                    }
+                    if ($key === '' && !empty($row['evolution_apikey'])) {
+                        $key = trim((string)$row['evolution_apikey']);
                     }
                 }
+            }
+        } catch (Exception $e) {}
 
-                $cols = $pdo->query("SHOW COLUMNS FROM `{$tabla}`")->fetchAll(PDO::FETCH_COLUMN);
-                if (in_array('clave', $cols, true) && in_array('valor', $cols, true)) {
-                    $kv = $pdo->query("SELECT clave, valor FROM `{$tabla}`")->fetchAll(PDO::FETCH_KEY_PAIR);
-                    foreach ($kv as $k => $v) {
-                        $kl = strtolower((string)$k);
-                        $vs = trim((string)$v);
-                        if ($vs === '') continue;
-                        if ($url === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && strpos($kl, 'url') !== false) {
-                            $url = $vs;
-                        }
-                        if ($key === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && (strpos($kl, 'key') !== false || strpos($kl, 'token') !== false)) {
-                            $key = $vs;
-                        }
-                        if ($inst === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && (strpos($kl, 'inst') !== false)) {
-                            $inst = $vs;
-                        }
-                    }
-                }
-            } catch (Exception $e) {}
+        // Respaldo en variables de entorno solo si en BD algún campo quedó vacío
+        if ($url === '') {
+            $url = trim((string)(getenv('EVOLUTION_URL') ?: getenv('EVOLUTION_API_URL') ?: ''));
+        }
+        if ($inst === '') {
+            $inst = trim((string)(getenv('EVOLUTION_INSTANCE') ?: ''));
+        }
+        if ($key === '') {
+            $key = trim((string)(getenv('EVOLUTION_APIKEY') ?: getenv('EVOLUTION_API_KEY') ?: ''));
         }
 
         return [
             'url'      => rtrim($url, '/'),
-            'apikey'   => $key,
             'instance' => $inst,
+            'apikey'   => $key,
         ];
     }
 
@@ -516,7 +516,6 @@ class RegistroMedicoPublicoController {
             $email      = trim((string)($input['email'] ?? ''));
             $cedula     = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
 
-            // Resultado exacto: ej. codigo_pais="1", whatsapp="3477976771" -> "13477976771"
             $whatsappNorm = self::normalizarWhatsapp($codigoPais, $telefono);
             if (strlen($whatsappNorm) < 9) {
                 http_response_code(400);
@@ -559,7 +558,7 @@ class RegistroMedicoPublicoController {
                     CURLOPT_RETURNTRANSFER => true,
                     CURLOPT_POST           => true,
                     CURLOPT_CONNECTTIMEOUT => 8,
-                    CURLOPT_TIMEOUT        => 15,
+                    CURLOPT_TIMEOUT        => 20,
                     CURLOPT_SSL_VERIFYPEER => false,
                     CURLOPT_SSL_VERIFYHOST => false,
                     CURLOPT_HTTPHEADER     => [
@@ -569,7 +568,11 @@ class RegistroMedicoPublicoController {
                     CURLOPT_POSTFIELDS     => json_encode([
                         'number'  => $whatsappNorm,
                         'text'    => $mensajeWa,
-                        'options' => ['delay' => 1000, 'presence' => 'composing']
+                        'options' => [
+                            'delay'       => 1000,
+                            'presence'    => 'composing',
+                            'linkPreview' => false
+                        ]
                     ], JSON_UNESCAPED_UNICODE)
                 ]);
                 $resWa  = curl_exec($ch);
@@ -582,7 +585,7 @@ class RegistroMedicoPublicoController {
                     $detalleError = $errWa ?: "Evolution API HTTP {$codeWa}: " . substr((string)$resWa, 0, 150);
                 }
             } else {
-                $detalleError = 'Variables EVOLUTION_API_URL, EVOLUTION_API_KEY o EVOLUTION_INSTANCE no configuradas.';
+                $detalleError = 'Faltan evolution_url, evolution_instance o evolution_apikey en gm_configuracion.';
             }
 
             if (!$enviado) {
