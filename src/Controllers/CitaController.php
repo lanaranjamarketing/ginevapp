@@ -321,6 +321,14 @@ class CitaController {
         return (float)$res['total'];
     }
 
+    private static function formatearDuracionSegundos(int $segundos): string {
+        $seg = max(0, $segundos);
+        $horas = str_pad((string)intdiv($seg, 3600), 2, '0', STR_PAD_LEFT);
+        $minutos = str_pad((string)intdiv($seg % 3600, 60), 2, '0', STR_PAD_LEFT);
+        $restante = str_pad((string)($seg % 60), 2, '0', STR_PAD_LEFT);
+        return "{$horas}:{$minutos}:{$restante}";
+    }
+
     /**
      * Normaliza y valida los ítems de financiamiento enviados al agendar una cita.
      */
@@ -460,11 +468,18 @@ class CitaController {
                         CONCAT(m.nombre, ' ', m.apellido) AS medico_nombre,
                         m.especialidad AS medico_especialidad,
                         ec.nombre AS estado_nombre,
-                        ec.color_hex AS estado_color
+                        ec.color_hex AS estado_color,
+                        COALESCE(ta.duracion_segundos, 0) AS duracion_segundos
                     FROM gm_citas c
                     LEFT JOIN gm_usuarios_extendidos p ON c.paciente_id = p.user_id
                     LEFT JOIN gm_usuarios_extendidos m ON c.medico_id = m.user_id
                     LEFT JOIN gm_estatus_cita ec ON c.estado_cita COLLATE utf8mb4_unicode_ci = ec.slug COLLATE utf8mb4_unicode_ci
+                    LEFT JOIN (
+                        SELECT cita_id, MAX(tiempo) AS duracion_segundos
+                        FROM gm_tiempo_atencion
+                        WHERE estado = 'completado' AND tiempo > 0
+                        GROUP BY cita_id
+                    ) ta ON ta.cita_id = c.id
                     WHERE $whereSql
                     ORDER BY 
                         c.fecha_cita ASC,
@@ -586,6 +601,7 @@ class CitaController {
                     } catch (Throwable $_) {}
                 }
 
+                $duracionSegundos              = (int)($cita['duracion_segundos'] ?? 0);
                 $montoFormateado               = number_format($montoGuardado, 2, '.', '');
                 $cita['servicios']             = $resServicios['servicios'];
                 $cita['total_usd']             = $montoFormateado;
@@ -605,6 +621,8 @@ class CitaController {
                 $cita['promedio_atencion_min'] = (int)round($promMin);
                 $cita['pacientes_delante']     = $pacientesDelante;
                 $cita['tiempo_estimado_min']   = $tiempoEstimadoMin;
+                $cita['duracion_segundos']     = $duracionSegundos;
+                $cita['duracion_formateada']   = self::formatearDuracionSegundos($duracionSegundos);
             }
             unset($cita);
 

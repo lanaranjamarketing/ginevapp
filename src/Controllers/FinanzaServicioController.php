@@ -477,6 +477,57 @@ class FinanzaServicioController {
     }
 
     /**
+     * Calcula los KPIs de ingresos (Hoy, Semana en curso, Mes en curso) directamente en MySQL
+     * para evitar procesar todos los registros en Flutter.
+     */
+    private static function calcularKpisIngresosMedico(PDO $pdo, int $medicoId): array {
+        $kpis = [
+            'ingresos_hoy_usd'    => 0.00,
+            'pagos_hoy_count'     => 0,
+            'ingresos_semana_usd' => 0.00,
+            'ingresos_mes_usd'    => 0.00,
+        ];
+
+        if ($medicoId <= 0) {
+            return $kpis;
+        }
+
+        // En gm_finanzas los cargos/ingresos generados por consultas/servicios entran en `debe`,
+        // y los egresos operativos entran en `haber` con prefijo `[EGRESO]`.
+        $exprIngreso = "
+            CASE
+                WHEN COALESCE(concepto, '') LIKE '%[EGRESO]%' THEN 0
+                WHEN COALESCE(debe, 0) > 0 THEN COALESCE(debe, 0)
+                WHEN COALESCE(haber, 0) > 0 THEN COALESCE(haber, 0)
+                ELSE 0
+            END
+        ";
+
+        $sqlKpi = "
+            SELECT
+                COALESCE(SUM(CASE WHEN DATE(fecha) = CURDATE() THEN ($exprIngreso) ELSE 0 END), 0) AS hoy_usd,
+                COALESCE(SUM(CASE WHEN DATE(fecha) = CURDATE() AND ($exprIngreso) > 0 THEN 1 ELSE 0 END), 0) AS hoy_count,
+                COALESCE(SUM(CASE WHEN YEARWEEK(fecha, 1) = YEARWEEK(CURDATE(), 1) THEN ($exprIngreso) ELSE 0 END), 0) AS semana_usd,
+                COALESCE(SUM(CASE WHEN YEAR(fecha) = YEAR(CURDATE()) AND MONTH(fecha) = MONTH(CURDATE()) THEN ($exprIngreso) ELSE 0 END), 0) AS mes_usd
+            FROM gm_finanzas
+            WHERE medico_id = :med
+        ";
+
+        $stmt = $pdo->prepare($sqlKpi);
+        $stmt->execute([':med' => $medicoId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($row) {
+            $kpis['ingresos_hoy_usd']    = round((float)$row['hoy_usd'], 2);
+            $kpis['pagos_hoy_count']     = (int)$row['hoy_count'];
+            $kpis['ingresos_semana_usd'] = round((float)$row['semana_usd'], 2);
+            $kpis['ingresos_mes_usd']    = round((float)$row['mes_usd'], 2);
+        }
+
+        return $kpis;
+    }
+
+    /**
      * GET /api/finanzas?medico_id=X&paciente_id=Y&filtro_tipo=dia|mes|custom
      */
     public static function listarFinanzas() {
@@ -488,10 +539,11 @@ class FinanzaServicioController {
 
             $condiciones = ["1=1"];
             $params = [];
+            $medicoId = !empty($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
 
-            if (!empty($_GET['medico_id'])) {
+            if ($medicoId > 0) {
                 $condiciones[] = "f.medico_id = :med";
-                $params[':med'] = (int)$_GET['medico_id'];
+                $params[':med'] = $medicoId;
             }
             if (!empty($_GET['paciente_id'])) {
                 $condiciones[] = "f.paciente_id = :pac";
@@ -540,6 +592,8 @@ class FinanzaServicioController {
                 $totalHaberBs  += (float)($m['haber_bs'] ?? 0);
             }
 
+            $kpisMedico = self::calcularKpisIngresosMedico($pdo, $medicoId);
+
             echo json_encode([
                 "status" => "success",
                 "resumen" => [
@@ -550,6 +604,7 @@ class FinanzaServicioController {
                     "total_haber_bs"      => round($totalHaberBs, 2),
                     "saldo_neto_bs"       => round($totalDebeBs - $totalHaberBs, 2)
                 ],
+                "kpis_medico" => $kpisMedico,
                 "total" => count($movimientos),
                 "data"  => $movimientos
             ], JSON_UNESCAPED_UNICODE);
