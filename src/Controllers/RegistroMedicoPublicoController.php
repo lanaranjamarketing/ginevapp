@@ -60,12 +60,40 @@ class RegistroMedicoPublicoController {
     }
 
     /**
-     * Normaliza el número de WhatsApp siguiendo la regla del sistema:
-     * Elimina '+', espacios, guiones, el código de país repetido y el '0' inicial.
-     * Ej: codigoPais='58', telefono='04126543211' -> '584126543211'
-     *     codigoPais='58', telefono='06543211'    -> '586543211'
-     *     codigoPais='1',  telefono='3456543212'  -> '13456543212'
+     * Divide una cadena de nombres o apellidos en [primero, segundo] respetando espacios y partículas (De, Del, La, Los, San).
      */
+    private static function separarPrimeroYSegundo(string $texto): array {
+        $limpio = trim(preg_replace('/\s+/', ' ', $texto));
+        if ($limpio === '') {
+            return ['', ''];
+        }
+        $tokens = explode(' ', $limpio);
+        if (count($tokens) === 1) {
+            return [$tokens[0], ''];
+        }
+
+        $particulas = ['DE', 'DEL', 'LA', 'LAS', 'LOS', 'SAN', 'SANTA', 'MC', 'MAC', 'VAN', 'VON'];
+        $primerGrupo = [$tokens[0]];
+        $idx = 1;
+
+        // Si el primer token es una partícula (ej. "DE LA CRUZ"), agrupar hasta el primer sustantivo
+        if (in_array(mb_strtoupper($tokens[0], 'UTF-8'), $particulas, true)) {
+            while ($idx < count($tokens)) {
+                $primerGrupo[] = $tokens[$idx];
+                $esPart = in_array(mb_strtoupper($tokens[$idx], 'UTF-8'), $particulas, true);
+                $idx++;
+                if (!$esPart) {
+                    break;
+                }
+            }
+        }
+
+        $primero = implode(' ', $primerGrupo);
+        $segundo = implode(' ', array_slice($tokens, $idx));
+
+        return [$primero, $segundo];
+    }
+
     private static function normalizarWhatsapp(string $codigoPais, string $telefono): string {
         $cod = preg_replace('/\D+/', '', $codigoPais);
         if ($cod === '') {
@@ -167,20 +195,25 @@ class RegistroMedicoPublicoController {
             return null;
         }
 
-        $nombre1   = trim((string)($userData['nombre1'] ?? $userData['primer_nombre'] ?? ''));
-        $nombre2   = trim((string)($userData['nombre2'] ?? $userData['segundo_nombre'] ?? ''));
-        $apellido1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? ''));
-        $apellido2 = trim((string)($userData['apellido2'] ?? $userData['segundo_apellido'] ?? ''));
+        $rawNom1 = trim((string)($userData['nombre1'] ?? $userData['primer_nombre'] ?? $userData['nombre'] ?? ''));
+        $rawNom2 = trim((string)($userData['nombre2'] ?? $userData['segundo_nombre'] ?? ''));
+        $rawApe1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? $userData['apellido'] ?? ''));
+        $rawApe2 = trim((string)($userData['apellido2'] ?? $userData['segundo_apellido'] ?? ''));
 
-        if ($nombre1 === '' && !empty($userData['nombre'])) {
-            $partesNom = preg_split('/\s+/', trim((string)$userData['nombre']));
-            $nombre1 = $partesNom[0] ?? '';
-            $nombre2 = count($partesNom) > 1 ? implode(' ', array_slice($partesNom, 1)) : '';
+        // Si el SACS envía ambos nombres juntos en nombre1 (ej. "HERIBERT MANUEL") y nombre2 vacío, dividirlos
+        if ($rawNom2 === '' && strpos($rawNom1, ' ') !== false) {
+            [$nombre1, $nombre2] = self::separarPrimeroYSegundo($rawNom1);
+        } else {
+            $nombre1 = $rawNom1;
+            $nombre2 = $rawNom2;
         }
-        if ($apellido1 === '' && !empty($userData['apellido'])) {
-            $partesApe = preg_split('/\s+/', trim((string)$userData['apellido']));
-            $apellido1 = $partesApe[0] ?? '';
-            $apellido2 = count($partesApe) > 1 ? implode(' ', array_slice($partesApe, 1)) : '';
+
+        // Si el SACS envía ambos apellidos juntos en apellido1 (ej. "SAEZ RODRIGUEZ") y apellido2 vacío, dividirlos
+        if ($rawApe2 === '' && strpos($rawApe1, ' ') !== false) {
+            [$apellido1, $apellido2] = self::separarPrimeroYSegundo($rawApe1);
+        } else {
+            $apellido1 = $rawApe1;
+            $apellido2 = $rawApe2;
         }
 
         $licenciaRaw = trim((string)($profData['licencia'] ?? $profData['matricula'] ?? $profData['mpps'] ?? ''));
@@ -411,9 +444,6 @@ class RegistroMedicoPublicoController {
         }
     }
 
-    /**
-     * Obtiene la configuración de Evolution API desde las tablas/variables del sistema
-     */
     private static function obtenerConfigEvolution(PDO $pdo): array {
         $url = trim((string)(getenv('EVOLUTION_API_URL') ?: getenv('EVO_URL') ?: ''));
         $key = trim((string)(getenv('EVOLUTION_API_KEY') ?: getenv('EVO_APIKEY') ?: ''));
@@ -428,7 +458,6 @@ class RegistroMedicoPublicoController {
                 $existe = $pdo->query("SHOW TABLES LIKE '{$tabla}'")->fetchColumn();
                 if (!$existe) continue;
 
-                // Intentar formato fila única
                 $row = $pdo->query("SELECT * FROM `{$tabla}` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
                 if ($row) {
                     foreach ($row as $k => $v) {
@@ -447,7 +476,6 @@ class RegistroMedicoPublicoController {
                     }
                 }
 
-                // Intentar formato clave-valor
                 $cols = $pdo->query("SHOW COLUMNS FROM `{$tabla}`")->fetchAll(PDO::FETCH_COLUMN);
                 if (in_array('clave', $cols, true) && in_array('valor', $cols, true)) {
                     $kv = $pdo->query("SELECT clave, valor FROM `{$tabla}`")->fetchAll(PDO::FETCH_KEY_PAIR);
@@ -520,7 +548,6 @@ class RegistroMedicoPublicoController {
             $pdo->prepare("INSERT INTO gm_otp_codigos (identificador, codigo, expira_en, usado) VALUES (:id, :cod, :exp, 0)")
                 ->execute([':id' => $whatsappNorm, ':cod' => $codigo, ':exp' => $expira]);
 
-            // 1. Intentar delegar si AuthController ya posee método helper público de envío WhatsApp
             $enviado = false;
             $detalleError = '';
 
@@ -533,7 +560,6 @@ class RegistroMedicoPublicoController {
                 }
             }
 
-            // 2. Envío directo vía Evolution API configurada en BD / entorno
             if (!$enviado) {
                 $evo = self::obtenerConfigEvolution($pdo);
                 if ($evo['url'] !== '' && $evo['apikey'] !== '' && $evo['instance'] !== '') {
@@ -650,7 +676,10 @@ class RegistroMedicoPublicoController {
             $universidad     = trim((string)($input['universidad'] ?? ''));
             $mpps            = trim((string)($input['mpps'] ?? ''));
             $cmm             = trim((string)($input['cmm'] ?? ''));
-            $rif             = strtoupper(trim((string)($input['rif'] ?? '')));
+            $rifTipo         = strtoupper(trim((string)($input['rif_tipo'] ?? '')));
+            $rifNumero       = preg_replace('/\D+/', '', (string)($input['rif_numero'] ?? ''));
+            $rifRaw          = strtoupper(trim((string)($input['rif'] ?? '')));
+            $rif             = $rifNumero !== '' ? (($rifTipo !== '' ? $rifTipo : 'V') . '-' . $rifNumero) : $rifRaw;
             $email           = trim((string)($input['email'] ?? ''));
             $codigoPais      = trim((string)($input['codigo_pais'] ?? '58'));
             $whatsapp        = self::normalizarWhatsapp($codigoPais, (string)($input['whatsapp'] ?? ''));
@@ -726,7 +755,6 @@ class RegistroMedicoPublicoController {
             $maxUserId = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 100) FROM gm_usuarios_extendidos")->fetchColumn();
             $nuevoUserId = $maxUserId + 1;
 
-            // Almacenar en gm_usuarios_extendidos (nombre, segundo_nombre, apellido, segundo_apellido, ocupacion, especialidad, universidad)
             $sqlIns = "INSERT INTO gm_usuarios_extendidos (
                 user_id, tipo_identificacion, cedula, whatsapp,
                 nombre, segundo_nombre, apellido, segundo_apellido,
@@ -763,7 +791,6 @@ class RegistroMedicoPublicoController {
                 ':sacs'    => $sacsVerif
             ]);
 
-            // Activar Plan Básico ($25/30 días) con prueba gratuita de 30 días
             $fechaInicio = date('Y-m-d');
             $fechaVenc   = date('Y-m-d', strtotime('+30 days'));
 
@@ -782,7 +809,6 @@ class RegistroMedicoPublicoController {
                 ':fvenc' => $fechaVenc
             ]);
 
-            // Guardar metadatos en gm_medico_meta (ocupacion, especialidad, universidad, mpps, cmm, rif, biolink_slug)
             $slugBiolink = self::generarSlugBiolink($pdo, $sexo, $nombre, $apellido, $nuevoUserId);
             try {
                 $pdo->exec("
@@ -823,6 +849,7 @@ class RegistroMedicoPublicoController {
                 'universidad'      => $universidad,
                 'mpps'             => $mpps,
                 'cmm'              => $cmm,
+                'rif'              => $rif,
                 'rol_medico'       => 'medico',
                 'rol'              => 'medico',
                 'biolink_slug'     => $slugBiolink,
