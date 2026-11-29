@@ -92,7 +92,6 @@ class MailerService
                 $cfg[$row['clave']] = $row['valor'];
             }
         } catch (Throwable $e) {
-            // Si falla BD, usar override si existe
         }
 
         if (is_array($override)) {
@@ -143,175 +142,66 @@ class MailerService
                 return ['ok' => false, 'error' => 'Correo destino inválido.'];
             }
 
-            // Si PHPMailer está instalado vía Composer
-            if (class_exists('\PHPMailer\PHPMailer\PHPMailer')) {
-                $mail = new \PHPMailer\PHPMailer\PHPMailer(true);
-                $mail->isSMTP();
-                $mail->Host       = $host;
-                $mail->SMTPAuth   = true;
-                $mail->Username   = $user;
-                $mail->Password   = $pass;
-                $mail->Port       = $port;
-                $mail->Timeout    = 12;
-                $mail->CharSet    = 'UTF-8';
-                $mail->SMTPOptions = [
-                    'ssl' => [
-                        'verify_peer'       => false,
-                        'verify_peer_name'  => false,
-                        'allow_self_signed' => true,
-                    ],
+            if (!function_exists('curl_init')) {
+                return ['ok' => false, 'error' => 'La extensión cURL no está habilitada en PHP.'];
+            }
+
+            $scheme = ($enc === 'ssl' || $port === 465) ? 'smtps' : 'smtp';
+            $url = "{$scheme}://{$host}:{$port}";
+
+            $encodedSubject  = '=?UTF-8?B?' . base64_encode($asunto) . '?=';
+            $encodedFromName = '=?UTF-8?B?' . base64_encode($fromName) . '?=';
+            $fromHeader      = $fromEmail ?: $user;
+
+            $rawMessage = implode("\r\n", [
+                "Date: " . date('r'),
+                "From: {$encodedFromName} <{$fromHeader}>",
+                "To: <{$destinatario}>",
+                "Subject: {$encodedSubject}",
+                "MIME-Version: 1.0",
+                "Content-Type: text/html; charset=UTF-8",
+                "Content-Transfer-Encoding: base64",
+                "",
+                chunk_split(base64_encode($htmlBody)),
+            ]);
+
+            $stream = fopen('php://temp', 'r+');
+            fwrite($stream, $rawMessage);
+            rewind($stream);
+
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $url);
+            curl_setopt($ch, CURLOPT_MAIL_FROM, "<{$fromHeader}>");
+            curl_setopt($ch, CURLOPT_MAIL_RCPT, ["<{$destinatario}>"]);
+            curl_setopt($ch, CURLOPT_USERNAME, $user);
+            curl_setopt($ch, CURLOPT_PASSWORD, $pass);
+            curl_setopt($ch, CURLOPT_READDATA, $stream);
+            curl_setopt($ch, CURLOPT_UPLOAD, true);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+
+            if ($enc === 'tls' && $scheme === 'smtp') {
+                curl_setopt($ch, CURLOPT_USE_SSL, CURLUSESSL_ALL);
+            }
+
+            $ok = curl_exec($ch);
+            $curlErr = curl_error($ch);
+            $curlErrno = curl_errno($ch);
+            curl_close($ch);
+            fclose($stream);
+
+            if ($ok === false) {
+                return [
+                    'ok' => false,
+                    'error' => "Error SMTP ({$host}:{$port} / {$enc}): [{$curlErrno}] {$curlErr}"
                 ];
-
-                if ($enc === 'ssl') {
-                    $mail->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_SMTPS;
-                } elseif ($enc === 'tls') {
-                    $mail->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
-                } else {
-                    $mail->SMTPSecure = '';
-                    $mail->SMTPAutoTLS = false;
-                }
-
-                $mail->setFrom($fromEmail ?: $user, $fromName);
-                $mail->addAddress($destinatario);
-                $mail->isHTML(true);
-                $mail->Subject = $asunto;
-                $mail->Body    = $htmlBody;
-                $mail->AltBody = strip_tags($htmlBody);
-
-                $mail->send();
-                return ['ok' => true];
             }
 
-            // Fallback nativo SMTP por sockets (sin dependencias externas)
-            return self::enviarSmtpNativo($host, $port, $enc, $user, $pass, $fromEmail ?: $user, $fromName, $destinatario, $asunto, $htmlBody);
+            return ['ok' => true];
         } catch (Throwable $e) {
-            return ['ok' => false, 'error' => 'Error SMTP: ' . $e->getMessage()];
+            return ['ok' => false, 'error' => 'Excepción SMTP: ' . $e->getMessage()];
         }
-    }
-
-    private static function enviarSmtpNativo(
-        string $host,
-        int $port,
-        string $enc,
-        string $user,
-        string $pass,
-        string $fromEmail,
-        string $fromName,
-        string $toEmail,
-        string $subject,
-        string $html
-    ): array {
-        $protocolo = ($enc === 'ssl') ? 'ssl://' : 'tcp://';
-        $contexto = stream_context_create([
-            'ssl' => [
-                'verify_peer'       => false,
-                'verify_peer_name'  => false,
-                'allow_self_signed' => true,
-            ],
-        ]);
-
-        $errno = 0;
-        $errstr = '';
-        $socket = @stream_socket_client($protocolo . $host . ':' . $port, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $contexto);
-        if (!$socket) {
-            return ['ok' => false, 'error' => "No se pudo conectar a $host:$port ($errno: $errstr)"];
-        }
-
-        stream_set_timeout($socket, 12);
-
-        $leer = function () use ($socket): string {
-            $resp = '';
-            while ($linea = fgets($socket, 515)) {
-                $resp .= $linea;
-                if (isset($linea[3]) && $linea[3] === ' ') {
-                    break;
-                }
-            }
-            return $resp;
-        };
-
-        $enviar = function (string $cmd) use ($socket, $leer): string {
-            fwrite($socket, $cmd . "\r\n");
-            return $leer();
-        };
-
-        $banner = $leer();
-        if (strpos($banner, '220') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Respuesta inicial SMTP inesperada: $banner"];
-        }
-
-        $ehlo = $enviar('EHLO ginevapp.com');
-        if ($enc === 'tls') {
-            $tlsResp = $enviar('STARTTLS');
-            if (strpos($tlsResp, '220') !== 0) {
-                fclose($socket);
-                return ['ok' => false, 'error' => "Error STARTTLS: $tlsResp"];
-            }
-            if (!@stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
-                fclose($socket);
-                return ['ok' => false, 'error' => 'No se pudo negociar cifrado TLS con el servidor SMTP.'];
-            }
-            $enviar('EHLO ginevapp.com');
-        }
-
-        $authResp = $enviar('AUTH LOGIN');
-        if (strpos($authResp, '334') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "El servidor SMTP rechazó AUTH LOGIN: $authResp"];
-        }
-
-        $uResp = $enviar(base64_encode($user));
-        if (strpos($uResp, '334') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Usuario SMTP no aceptado: $uResp"];
-        }
-
-        $pResp = $enviar(base64_encode($pass));
-        if (strpos($pResp, '235') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Autenticación SMTP fallida (verifica usuario/contraseña): $pResp"];
-        }
-
-        $fromResp = $enviar("MAIL FROM:<$fromEmail>");
-        if (strpos($fromResp, '250') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Remitente rechazado: $fromResp"];
-        }
-
-        $toResp = $enviar("RCPT TO:<$toEmail>");
-        if (strpos($toResp, '250') !== 0 && strpos($toResp, '251') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Destinatario rechazado: $toResp"];
-        }
-
-        $dataResp = $enviar('DATA');
-        if (strpos($dataResp, '354') !== 0) {
-            fclose($socket);
-            return ['ok' => false, 'error' => "Error en comando DATA: $dataResp"];
-        }
-
-        $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-        $encodedFromName = '=?UTF-8?B?' . base64_encode($fromName) . '?=';
-        $headers = [
-            "Date: " . date('r'),
-            "From: $encodedFromName <$fromEmail>",
-            "To: <$toEmail>",
-            "Subject: $encodedSubject",
-            "MIME-Version: 1.0",
-            "Content-Type: text/html; charset=UTF-8",
-            "Content-Transfer-Encoding: base64",
-        ];
-
-        $cuerpo = implode("\r\n", $headers) . "\r\n\r\n" . chunk_split(base64_encode($html)) . "\r\n.";
-        $finResp = $enviar($cuerpo);
-        $enviar('QUIT');
-        fclose($socket);
-
-        if (strpos($finResp, '250') !== 0) {
-            return ['ok' => false, 'error' => "El servidor SMTP no confirmó la entrega: $finResp"];
-        }
-
-        return ['ok' => true];
     }
 }
