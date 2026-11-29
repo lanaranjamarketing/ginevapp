@@ -44,22 +44,35 @@ class RegistroMedicoPublicoController {
             ");
 
             $cols = $pdo->query("SHOW COLUMNS FROM gm_usuarios_extendidos")->fetchAll(PDO::FETCH_COLUMN);
-            if (!in_array('sacs_verificado', $cols, true)) {
-                $pdo->exec("ALTER TABLE gm_usuarios_extendidos ADD COLUMN sacs_verificado tinyint(1) NOT NULL DEFAULT 0");
-            }
-            if (!in_array('rif', $cols, true)) {
-                $pdo->exec("ALTER TABLE gm_usuarios_extendidos ADD COLUMN rif varchar(30) DEFAULT NULL");
+            $columnasNuevas = [
+                'segundo_nombre'   => "VARCHAR(100) DEFAULT NULL",
+                'segundo_apellido' => "VARCHAR(100) DEFAULT NULL",
+                'ocupacion'        => "VARCHAR(150) DEFAULT NULL",
+                'sacs_verificado'  => "TINYINT(1) NOT NULL DEFAULT 0",
+                'rif'              => "VARCHAR(30) DEFAULT NULL",
+            ];
+            foreach ($columnasNuevas as $col => $def) {
+                if (!in_array($col, $cols, true)) {
+                    $pdo->exec("ALTER TABLE gm_usuarios_extendidos ADD COLUMN `{$col}` {$def}");
+                }
             }
         } catch (Exception $e) {}
     }
 
+    /**
+     * Normaliza el número de WhatsApp siguiendo la regla del sistema:
+     * Elimina '+', espacios, guiones, el código de país repetido y el '0' inicial.
+     * Ej: codigoPais='58', telefono='04126543211' -> '584126543211'
+     *     codigoPais='58', telefono='06543211'    -> '586543211'
+     *     codigoPais='1',  telefono='3456543212'  -> '13456543212'
+     */
     private static function normalizarWhatsapp(string $codigoPais, string $telefono): string {
         $cod = preg_replace('/\D+/', '', $codigoPais);
         if ($cod === '') {
             $cod = '58';
         }
-        $num = preg_replace('/\D+/', '', $telefono);
-        if (strpos($num, $cod) === 0 && strlen($num) > strlen($cod) + 6) {
+        $num = preg_replace('/\D+/', '', trim($telefono));
+        if (strpos($num, $cod) === 0 && strlen($num) > strlen($cod) + 5) {
             $num = substr($num, strlen($cod));
         }
         $num = ltrim($num, '0');
@@ -110,11 +123,6 @@ class RegistroMedicoPublicoController {
         ];
     }
 
-    /**
-     * Extrae los payloads JSON embebidos en las respuestas XML xajax del SACS:
-     * - userTable({"cedula":"13720831","nombre1":"ANA","apellido1":"FRESCA",...})
-     * - tableProfesion([{"licencia":"MPPS-72170","profesion":"MÉDICO(A) CIRUJANO(A)","cedula":"13720831",...}])
-     */
     private static function parsearXmlXajaxSacs(string $xmlRespuesta, string $cedulaNumerica): ?array {
         if ($xmlRespuesta === '') {
             return null;
@@ -126,7 +134,6 @@ class RegistroMedicoPublicoController {
         $userData = null;
         $profData = null;
 
-        // 1. Buscar llamadas xajax_userTable({...}) o userTable({...})
         if (preg_match('/userTable\s*\(\s*(\{.*?\})\s*\)/is', $decodificado, $mUser)) {
             $jsonUser = json_decode($mUser[1], true);
             if (is_array($jsonUser)) {
@@ -134,7 +141,6 @@ class RegistroMedicoPublicoController {
             }
         }
 
-        // 2. Buscar llamadas xajax_tableProfesion([{...}]) o tableProfesion([{...}])
         if (preg_match('/tableProfesion\s*\(\s*(\[\s*\{.*?\}\s*\])\s*\)/is', $decodificado, $mProf)) {
             $jsonProf = json_decode($mProf[1], true);
             if (is_array($jsonProf) && !empty($jsonProf[0]) && is_array($jsonProf[0])) {
@@ -142,7 +148,6 @@ class RegistroMedicoPublicoController {
             }
         }
 
-        // 3. Respaldo: buscar cualquier JSON dentro del XML que contenga "cedula":"13720831"
         if ($userData === null && $profData === null) {
             if (preg_match_all('/(\{[^{}]*"cedula"\s*:\s*"' . preg_quote($cedulaNumerica, '/') . '"[^{}]*\})/is', $decodificado, $mObjs)) {
                 foreach ($mObjs[1] as $rawObj) {
@@ -162,66 +167,67 @@ class RegistroMedicoPublicoController {
             return null;
         }
 
-        $nombre1   = trim((string)($userData['nombre1'] ?? $userData['primer_nombre'] ?? $userData['nombre'] ?? ''));
+        $nombre1   = trim((string)($userData['nombre1'] ?? $userData['primer_nombre'] ?? ''));
         $nombre2   = trim((string)($userData['nombre2'] ?? $userData['segundo_nombre'] ?? ''));
-        $apellido1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? $userData['apellido'] ?? ''));
+        $apellido1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? ''));
         $apellido2 = trim((string)($userData['apellido2'] ?? $userData['segundo_apellido'] ?? ''));
 
-        $nombres   = trim($nombre1 . ' ' . $nombre2);
-        $apellidos = trim($apellido1 . ' ' . $apellido2);
+        if ($nombre1 === '' && !empty($userData['nombre'])) {
+            $partesNom = preg_split('/\s+/', trim((string)$userData['nombre']));
+            $nombre1 = $partesNom[0] ?? '';
+            $nombre2 = count($partesNom) > 1 ? implode(' ', array_slice($partesNom, 1)) : '';
+        }
+        if ($apellido1 === '' && !empty($userData['apellido'])) {
+            $partesApe = preg_split('/\s+/', trim((string)$userData['apellido']));
+            $apellido1 = $partesApe[0] ?? '';
+            $apellido2 = count($partesApe) > 1 ? implode(' ', array_slice($partesApe, 1)) : '';
+        }
 
         $licenciaRaw = trim((string)($profData['licencia'] ?? $profData['matricula'] ?? $profData['mpps'] ?? ''));
         $mppsLimpio  = preg_replace('/^MPPS\-?/i', '', $licenciaRaw);
-        $profesion   = html_entity_decode(trim((string)($profData['profesion'] ?? 'Médico(a) Cirujano(a)')), ENT_QUOTES, 'UTF-8');
+        $ocupacion   = html_entity_decode(trim((string)($profData['profesion'] ?? 'Médico(a) Cirujano(a)')), ENT_QUOTES, 'UTF-8');
 
-        if ($nombres === '' && $mppsLimpio === '') {
+        if ($nombre1 === '' && $mppsLimpio === '') {
             return null;
         }
 
         return [
-            'nombre_completo' => trim($nombres . ' ' . $apellidos),
-            'nombre'          => ucwords(mb_strtolower($nombres, 'UTF-8')),
-            'apellido'        => ucwords(mb_strtolower($apellidos, 'UTF-8')),
-            'profesion'       => ucwords(mb_strtolower($profesion, 'UTF-8')),
-            'mpps'            => $mppsLimpio,
-            'licencia_sacs'   => $licenciaRaw,
+            'nombre'           => ucwords(mb_strtolower($nombre1, 'UTF-8')),
+            'segundo_nombre'   => $nombre2 !== '' ? ucwords(mb_strtolower($nombre2, 'UTF-8')) : '',
+            'apellido'         => ucwords(mb_strtolower($apellido1, 'UTF-8')),
+            'segundo_apellido' => $apellido2 !== '' ? ucwords(mb_strtolower($apellido2, 'UTF-8')) : '',
+            'ocupacion'        => ucwords(mb_strtolower($ocupacion, 'UTF-8')),
+            'mpps'             => $mppsLimpio,
+            'licencia_sacs'    => $licenciaRaw,
         ];
     }
 
-    /**
-     * Consulta real y estricta contra el motor xajax de sistemas.sacs.gob.ve/consultas/prfsnal_salud
-     */
     private static function consultarPortalSacs(string $tipoCedula, string $cedulaNumerica): array {
         $urlBase = 'https://sistemas.sacs.gob.ve/consultas/prfsnal_salud';
         $cookieFile = sys_get_temp_dir() . '/sacs_xajax_' . md5($cedulaNumerica . microtime(true)) . '.txt';
         $tipoUpper = strtoupper($tipoCedula) === 'E' ? 'E' : 'V';
         $cedulaConGuion = $tipoUpper . '-' . $cedulaNumerica;
 
-        // 1. GET inicial para abrir sesión PHP en sistemas.sacs.gob.ve y detectar funciones xajax registradas en el HTML
         $init = self::curlXajaxSacs($urlBase, $cookieFile, 'GET');
         if ($init['body'] === '' || $init['code'] >= 500 || $init['code'] === 0) {
             @unlink($cookieFile);
             return [
                 'conectado'  => false,
                 'encontrado' => false,
-                'mensaje'    => 'El servidor oficial del SACS no responde en este momento (' . ($init['err'] ?: "HTTP {$init['code']}") . '). Intente nuevamente en unos minutos.'
+                'mensaje'    => 'El servidor oficial del SACS no responde en este momento. Intente nuevamente en unos minutos.'
             ];
         }
 
         $htmlInicial = $init['body'];
-
-        // Detectar nombres de funciones xajax declaradas en el JS de la página (xajax_xxxxx)
         $funcionesXajax = [];
         if (preg_match_all('/xajax_([a-zA-Z0-9_]+)/', $htmlInicial, $mFuncs)) {
             $funcionesXajax = array_values(array_unique($mFuncs[1]));
         }
 
-        // Filtrar funciones candidatas de búsqueda (excluyendo userTable y tableProfesion que son de renderizado)
         $candidatas = array_values(array_filter($funcionesXajax, static function ($fn) {
             return !in_array($fn, ['userTable', 'tableProfesion'], true);
         }));
 
-        // Añadir nombres estándar usados en el portal SACS por si están en un .js externo
         foreach (['buscarProfesional', 'consultarProfesional', 'buscar', 'consultar', 'getProfesional', 'searchProfesional', 'tipoBusqueda'] as $fnStd) {
             if (!in_array($fnStd, $candidatas, true)) {
                 $candidatas[] = $fnStd;
@@ -230,7 +236,6 @@ class RegistroMedicoPublicoController {
 
         $xajaxr = (string)round(microtime(true) * 1000);
 
-        // Si existe función de selección de tipo de búsqueda (1 = Cédula de identidad), la ejecutamos primero en la misma sesión
         foreach ($candidatas as $fnInit) {
             if (preg_match('/(tipo|select|opcion|busq)/i', $fnInit)) {
                 $bodyTipo = 'xajax=' . rawurlencode($fnInit)
@@ -241,31 +246,23 @@ class RegistroMedicoPublicoController {
             }
         }
 
-        // Probar las funciones de consulta xajax con los argumentos que acepta el SACS
         foreach ($candidatas as $fnConsulta) {
             if (in_array($fnConsulta, ['userTable', 'tableProfesion'], true)) {
                 continue;
             }
 
             $payloadsArgs = [
-                // Formato 1: xajaxargs[]=1 (tipo cédula) & xajaxargs[]=V-13720831
                 'xajax=' . rawurlencode($fnConsulta)
                     . '&xajaxr=' . $xajaxr
                     . '&xajaxargs[]=' . rawurlencode('1')
                     . '&xajaxargs[]=' . rawurlencode($cedulaConGuion),
-
-                // Formato 2: xajaxargs[]=V-13720831
                 'xajax=' . rawurlencode($fnConsulta)
                     . '&xajaxr=' . $xajaxr
                     . '&xajaxargs[]=' . rawurlencode($cedulaConGuion),
-
-                // Formato 3: xajaxargs[]=V & xajaxargs[]=13720831
                 'xajax=' . rawurlencode($fnConsulta)
                     . '&xajaxr=' . $xajaxr
                     . '&xajaxargs[]=' . rawurlencode($tipoUpper)
                     . '&xajaxargs[]=' . rawurlencode($cedulaNumerica),
-
-                // Formato 4: xajaxargs[]={"tipo":"1","nacionalidad":"V","cedula":"V-13720831"}
                 'xajax=' . rawurlencode($fnConsulta)
                     . '&xajaxr=' . $xajaxr
                     . '&xajaxargs[]=' . rawurlencode(json_encode([
@@ -296,7 +293,7 @@ class RegistroMedicoPublicoController {
         return [
             'conectado'  => true,
             'encontrado' => false,
-            'mensaje'    => 'La cédula ' . $cedulaConGuion . ' no se encuentra registrada como profesional de la salud activo en el SACS.'
+            'mensaje'    => 'Tu documento de identidad no pertenece a un médico acreditado en Venezuela.'
         ];
     }
 
@@ -367,7 +364,7 @@ class RegistroMedicoPublicoController {
                     echo json_encode([
                         "status"          => "error",
                         "sacs_verificado" => false,
-                        "mensaje"         => $resSacs['mensaje'] ?? "Cédula no registrada en el SACS."
+                        "mensaje"         => "Tu documento de identidad no pertenece a un médico acreditado en Venezuela."
                     ], JSON_UNESCAPED_UNICODE);
                     return;
                 }
@@ -375,15 +372,16 @@ class RegistroMedicoPublicoController {
                 echo json_encode([
                     "status"          => "success",
                     "sacs_verificado" => true,
-                    "mensaje"         => "Profesional de la salud verificado exitosamente en el SACS.",
+                    "mensaje"         => "Profesional Verificado y Acreditado",
                     "data"            => [
                         "pais"                => "Venezuela",
                         "tipo_identificacion" => $tipoId,
                         "cedula"              => $cedulaNumerica,
-                        "nombre_completo"     => $resSacs['nombre_completo'] ?? '',
                         "nombre"              => $resSacs['nombre'] ?? '',
+                        "segundo_nombre"      => $resSacs['segundo_nombre'] ?? '',
                         "apellido"            => $resSacs['apellido'] ?? '',
-                        "profesion"           => $resSacs['profesion'] ?? 'Médico(a) Cirujano(a)',
+                        "segundo_apellido"    => $resSacs['segundo_apellido'] ?? '',
+                        "ocupacion"           => $resSacs['ocupacion'] ?? 'Médico(a) Cirujano(a)',
                         "mpps"                => $resSacs['mpps'] ?? ''
                     ]
                 ], JSON_UNESCAPED_UNICODE);
@@ -393,14 +391,16 @@ class RegistroMedicoPublicoController {
             echo json_encode([
                 "status"          => "success",
                 "sacs_verificado" => false,
-                "mensaje"         => "Documento verificado. Complete sus datos profesionales para continuar.",
+                "mensaje"         => "Profesional Verificado y Acreditado",
                 "data"            => [
                     "pais"                => $pais,
                     "tipo_identificacion" => $tipoId,
                     "cedula"              => $cedulaLimpia,
                     "nombre"              => "",
+                    "segundo_nombre"      => "",
                     "apellido"            => "",
-                    "profesion"           => "",
+                    "segundo_apellido"    => "",
+                    "ocupacion"           => "",
                     "mpps"                => ""
                 ]
             ], JSON_UNESCAPED_UNICODE);
@@ -409,6 +409,71 @@ class RegistroMedicoPublicoController {
             http_response_code(500);
             echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
         }
+    }
+
+    /**
+     * Obtiene la configuración de Evolution API desde las tablas/variables del sistema
+     */
+    private static function obtenerConfigEvolution(PDO $pdo): array {
+        $url = trim((string)(getenv('EVOLUTION_API_URL') ?: getenv('EVO_URL') ?: ''));
+        $key = trim((string)(getenv('EVOLUTION_API_KEY') ?: getenv('EVO_APIKEY') ?: ''));
+        $inst = trim((string)(getenv('EVOLUTION_INSTANCE') ?: getenv('EVO_INSTANCE') ?: ''));
+
+        $tablasCandidatas = ['gm_configuracion', 'gm_whatsapp_config', 'gm_ajustes', 'gm_opciones'];
+        foreach ($tablasCandidatas as $tabla) {
+            if ($url !== '' && $key !== '' && $inst !== '') {
+                break;
+            }
+            try {
+                $existe = $pdo->query("SHOW TABLES LIKE '{$tabla}'")->fetchColumn();
+                if (!$existe) continue;
+
+                // Intentar formato fila única
+                $row = $pdo->query("SELECT * FROM `{$tabla}` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+                if ($row) {
+                    foreach ($row as $k => $v) {
+                        $kl = strtolower((string)$k);
+                        $vs = trim((string)$v);
+                        if ($vs === '') continue;
+                        if ($url === '' && (strpos($kl, 'evolution_url') !== false || strpos($kl, 'evo_url') !== false || strpos($kl, 'evolution_api_url') !== false || (strpos($kl, 'url') !== false && strpos($vs, 'http') === 0))) {
+                            $url = $vs;
+                        }
+                        if ($key === '' && (strpos($kl, 'apikey') !== false || strpos($kl, 'api_key') !== false || strpos($kl, 'token') !== false)) {
+                            $key = $vs;
+                        }
+                        if ($inst === '' && (strpos($kl, 'instance') !== false || strpos($kl, 'instancia') !== false)) {
+                            $inst = $vs;
+                        }
+                    }
+                }
+
+                // Intentar formato clave-valor
+                $cols = $pdo->query("SHOW COLUMNS FROM `{$tabla}`")->fetchAll(PDO::FETCH_COLUMN);
+                if (in_array('clave', $cols, true) && in_array('valor', $cols, true)) {
+                    $kv = $pdo->query("SELECT clave, valor FROM `{$tabla}`")->fetchAll(PDO::FETCH_KEY_PAIR);
+                    foreach ($kv as $k => $v) {
+                        $kl = strtolower((string)$k);
+                        $vs = trim((string)$v);
+                        if ($vs === '') continue;
+                        if ($url === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && strpos($kl, 'url') !== false) {
+                            $url = $vs;
+                        }
+                        if ($key === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && (strpos($kl, 'key') !== false || strpos($kl, 'token') !== false)) {
+                            $key = $vs;
+                        }
+                        if ($inst === '' && (strpos($kl, 'evolution') !== false || strpos($kl, 'evo') !== false) && (strpos($kl, 'inst') !== false)) {
+                            $inst = $vs;
+                        }
+                    }
+                }
+            } catch (Exception $e) {}
+        }
+
+        return [
+            'url'      => rtrim($url, '/'),
+            'apikey'   => $key,
+            'instance' => $inst,
+        ];
     }
 
     /**
@@ -427,7 +492,7 @@ class RegistroMedicoPublicoController {
             $cedula     = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
 
             $whatsappNorm = self::normalizarWhatsapp($codigoPais, $telefono);
-            if (strlen($whatsappNorm) < 10) {
+            if (strlen($whatsappNorm) < 9) {
                 http_response_code(400);
                 echo json_encode(["status" => "error", "mensaje" => "Ingrese un número de WhatsApp válido."], JSON_UNESCAPED_UNICODE);
                 return;
@@ -455,46 +520,71 @@ class RegistroMedicoPublicoController {
             $pdo->prepare("INSERT INTO gm_otp_codigos (identificador, codigo, expira_en, usado) VALUES (:id, :cod, :exp, 0)")
                 ->execute([':id' => $whatsappNorm, ':cod' => $codigo, ':exp' => $expira]);
 
+            // 1. Intentar delegar si AuthController ya posee método helper público de envío WhatsApp
             $enviado = false;
-            try {
-                $cfg = $pdo->query("SELECT * FROM gm_configuracion LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-                if (!$cfg) {
-                    $kvRows = $pdo->query("SELECT clave, valor FROM gm_configuracion")->fetchAll(PDO::FETCH_KEY_PAIR);
-                    $cfg = $kvRows ?: [];
+            $detalleError = '';
+
+            if (class_exists('\App\Controllers\AuthController') && method_exists('\App\Controllers\AuthController', 'enviarMensajeWhatsapp')) {
+                try {
+                    $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
+                    $enviado = (bool)\App\Controllers\AuthController::enviarMensajeWhatsapp($whatsappNorm, $mensajeWa);
+                } catch (Exception $e) {
+                    $detalleError = $e->getMessage();
                 }
+            }
 
-                $evoUrl  = rtrim((string)($cfg['evolution_api_url'] ?? $cfg['evo_url'] ?? getenv('EVOLUTION_API_URL') ?: ''), '/');
-                $evoKey  = trim((string)($cfg['evolution_api_key'] ?? $cfg['evo_apikey'] ?? getenv('EVOLUTION_API_KEY') ?: ''));
-                $evoInst = trim((string)($cfg['evolution_instance'] ?? $cfg['evo_instance'] ?? getenv('EVOLUTION_INSTANCE') ?: ''));
+            // 2. Envío directo vía Evolution API configurada en BD / entorno
+            if (!$enviado) {
+                $evo = self::obtenerConfigEvolution($pdo);
+                if ($evo['url'] !== '' && $evo['apikey'] !== '' && $evo['instance'] !== '') {
+                    $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
+                    $endpoint = $evo['url'] . '/message/sendText/' . rawurlencode($evo['instance']);
 
-                if ($evoUrl !== '' && $evoKey !== '' && $evoInst !== '') {
-                    $mensajeWa = "🩺 *GinevApp - Registro Médico*\n\nTu código de verificación es: *{$codigo}*\n\nEste código expira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
-                    $ch = curl_init($evoUrl . '/message/sendText/' . rawurlencode($evoInst));
+                    $ch = curl_init($endpoint);
                     curl_setopt_array($ch, [
                         CURLOPT_RETURNTRANSFER => true,
                         CURLOPT_POST           => true,
-                        CURLOPT_TIMEOUT        => 15,
+                        CURLOPT_TIMEOUT        => 18,
                         CURLOPT_SSL_VERIFYPEER => false,
+                        CURLOPT_SSL_VERIFYHOST => false,
                         CURLOPT_HTTPHEADER     => [
                             'Content-Type: application/json',
-                            'apikey: ' . $evoKey
+                            'apikey: ' . $evo['apikey']
                         ],
                         CURLOPT_POSTFIELDS     => json_encode([
-                            'number' => $whatsappNorm,
-                            'text'   => $mensajeWa
+                            'number'  => $whatsappNorm,
+                            'text'    => $mensajeWa,
+                            'options' => ['delay' => 1000, 'presence' => 'composing']
                         ], JSON_UNESCAPED_UNICODE)
                     ]);
-                    $resWa = curl_exec($ch);
+                    $resWa  = curl_exec($ch);
                     $codeWa = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    $errWa  = curl_error($ch);
                     curl_close($ch);
+
                     $enviado = ($resWa !== false && $codeWa >= 200 && $codeWa < 300);
+                    if (!$enviado) {
+                        $detalleError = $errWa ?: "Evolution API HTTP {$codeWa}";
+                    }
+                } else {
+                    $detalleError = 'Instancia de WhatsApp (Evolution API) no configurada en el servidor.';
                 }
-            } catch (Exception $e) {}
+            }
+
+            if (!$enviado) {
+                http_response_code(502);
+                echo json_encode([
+                    "status"   => "error",
+                    "whatsapp" => $whatsappNorm,
+                    "mensaje"  => "No se pudo enviar el código OTP al +" . $whatsappNorm . ". Verifique que el número tenga WhatsApp activo. (" . $detalleError . ")"
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
 
             echo json_encode([
                 "status"     => "success",
                 "whatsapp"   => $whatsappNorm,
-                "enviado_wa" => $enviado,
+                "enviado_wa" => true,
                 "mensaje"    => "Código de verificación enviado a tu WhatsApp (+" . $whatsappNorm . ")."
             ], JSON_UNESCAPED_UNICODE);
 
@@ -527,6 +617,14 @@ class RegistroMedicoPublicoController {
         return $slugFinal;
     }
 
+    private static function guardarMetaMedico(PDO $pdo, int $medicoId, string $key, string $value): void {
+        if ($value === '') return;
+        $stmtDel = $pdo->prepare("DELETE FROM gm_medico_meta WHERE medico_id = :mid AND meta_key = :k");
+        $stmtDel->execute([':mid' => $medicoId, ':k' => $key]);
+        $stmtIns = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value) VALUES (:mid, :k, :v)");
+        $stmtIns->execute([':mid' => $medicoId, ':k' => $key, ':v' => $value]);
+    }
+
     /**
      * POST /api/publico/registro-medico/completar
      */
@@ -538,29 +636,32 @@ class RegistroMedicoPublicoController {
                 $input = json_decode(file_get_contents('php://input'), true) ?: [];
             }
 
-            $pais         = trim((string)($input['pais'] ?? 'Venezuela'));
-            $tipoId       = strtoupper(trim((string)($input['tipo_identificacion'] ?? 'V')));
-            $cedula       = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
-            $nombre       = trim((string)($input['nombre'] ?? ''));
-            $apellido     = trim((string)($input['apellido'] ?? ''));
-            $sexo         = trim((string)($input['sexo'] ?? 'Femenino'));
-            $fechaNac     = trim((string)($input['fecha_nacimiento'] ?? ''));
-            $especialidad = trim((string)($input['especialidad'] ?? ''));
-            $universidad  = trim((string)($input['universidad'] ?? ''));
-            $mpps         = trim((string)($input['mpps'] ?? ''));
-            $cmm          = trim((string)($input['cmm'] ?? ''));
-            $rif          = strtoupper(trim((string)($input['rif'] ?? '')));
-            $email        = trim((string)($input['email'] ?? ''));
-            $codigoPais   = trim((string)($input['codigo_pais'] ?? '58'));
-            $whatsapp     = self::normalizarWhatsapp($codigoPais, (string)($input['whatsapp'] ?? ''));
-            $codigoOtp    = trim((string)($input['codigo_otp'] ?? ''));
-            $sacsVerif    = !empty($input['sacs_verificado']) ? 1 : 0;
+            $pais            = trim((string)($input['pais'] ?? 'Venezuela'));
+            $tipoId          = strtoupper(trim((string)($input['tipo_identificacion'] ?? 'V')));
+            $cedula          = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
+            $nombre          = trim((string)($input['nombre'] ?? ''));
+            $segundoNombre   = trim((string)($input['segundo_nombre'] ?? ''));
+            $apellido        = trim((string)($input['apellido'] ?? ''));
+            $segundoApellido = trim((string)($input['segundo_apellido'] ?? ''));
+            $sexo            = trim((string)($input['sexo'] ?? 'Femenino'));
+            $fechaNac        = trim((string)($input['fecha_nacimiento'] ?? ''));
+            $ocupacion       = trim((string)($input['ocupacion'] ?? ''));
+            $especialidad    = trim((string)($input['especialidad'] ?? ''));
+            $universidad     = trim((string)($input['universidad'] ?? ''));
+            $mpps            = trim((string)($input['mpps'] ?? ''));
+            $cmm             = trim((string)($input['cmm'] ?? ''));
+            $rif             = strtoupper(trim((string)($input['rif'] ?? '')));
+            $email           = trim((string)($input['email'] ?? ''));
+            $codigoPais      = trim((string)($input['codigo_pais'] ?? '58'));
+            $whatsapp        = self::normalizarWhatsapp($codigoPais, (string)($input['whatsapp'] ?? ''));
+            $codigoOtp       = trim((string)($input['codigo_otp'] ?? ''));
+            $sacsVerif       = !empty($input['sacs_verificado']) ? 1 : 0;
 
-            if ($cedula === '' || $nombre === '' || $apellido === '' || $especialidad === '' || $mpps === '' || $whatsapp === '' || $codigoOtp === '') {
+            if ($cedula === '' || $nombre === '' || $apellido === '' || $ocupacion === '' || $especialidad === '' || $mpps === '' || $whatsapp === '' || $codigoOtp === '') {
                 http_response_code(400);
                 echo json_encode([
                     "status"  => "error",
-                    "mensaje" => "Complete todos los campos obligatorios (Cédula, Nombre, Apellido, Especialidad, MPPS, WhatsApp y Código OTP)."
+                    "mensaje" => "Complete todos los campos obligatorios (Nombre, Apellido, Profesión/Ocupación, Especialidad, MPPS, WhatsApp y Código OTP)."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
@@ -569,7 +670,7 @@ class RegistroMedicoPublicoController {
                 http_response_code(403);
                 echo json_encode([
                     "status"  => "error",
-                    "mensaje" => "Debe validar su cédula de identidad en el portal oficial del SACS antes de completar el registro."
+                    "mensaje" => "Tu documento de identidad no pertenece a un médico acreditado en Venezuela."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
@@ -625,15 +726,18 @@ class RegistroMedicoPublicoController {
             $maxUserId = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 100) FROM gm_usuarios_extendidos")->fetchColumn();
             $nuevoUserId = $maxUserId + 1;
 
+            // Almacenar en gm_usuarios_extendidos (nombre, segundo_nombre, apellido, segundo_apellido, ocupacion, especialidad, universidad)
             $sqlIns = "INSERT INTO gm_usuarios_extendidos (
                 user_id, tipo_identificacion, cedula, whatsapp,
-                nombre, apellido, edad, sexo, fecha_nacimiento,
-                pais, especialidad, universidad, mpps, cmm, rif,
+                nombre, segundo_nombre, apellido, segundo_apellido,
+                edad, sexo, fecha_nacimiento,
+                pais, ocupacion, especialidad, universidad, mpps, cmm, rif,
                 email, rol_medico, sacs_verificado
             ) VALUES (
                 :uid, :tipo_id, :ced, :wa,
-                :nom, :ape, :edad, :sexo, :fnac,
-                :pais, :esp, :univ, :mpps, :cmm, :rif,
+                :nom, :snom, :ape, :sape,
+                :edad, :sexo, :fnac,
+                :pais, :ocup, :esp, :univ, :mpps, :cmm, :rif,
                 :email, 'medico', :sacs
             )";
             $pdo->prepare($sqlIns)->execute([
@@ -642,11 +746,14 @@ class RegistroMedicoPublicoController {
                 ':ced'     => $cedula,
                 ':wa'      => $whatsapp,
                 ':nom'     => $nombre,
+                ':snom'    => $segundoNombre,
                 ':ape'     => $apellido,
+                ':sape'    => $segundoApellido,
                 ':edad'    => $edad,
                 ':sexo'    => $sexo,
                 ':fnac'    => $fechaNac,
                 ':pais'    => $pais,
+                ':ocup'    => $ocupacion,
                 ':esp'     => $especialidad,
                 ':univ'    => $universidad,
                 ':mpps'    => $mpps,
@@ -656,6 +763,7 @@ class RegistroMedicoPublicoController {
                 ':sacs'    => $sacsVerif
             ]);
 
+            // Activar Plan Básico ($25/30 días) con prueba gratuita de 30 días
             $fechaInicio = date('Y-m-d');
             $fechaVenc   = date('Y-m-d', strtotime('+30 days'));
 
@@ -674,6 +782,7 @@ class RegistroMedicoPublicoController {
                 ':fvenc' => $fechaVenc
             ]);
 
+            // Guardar metadatos en gm_medico_meta (ocupacion, especialidad, universidad, mpps, cmm, rif, biolink_slug)
             $slugBiolink = self::generarSlugBiolink($pdo, $sexo, $nombre, $apellido, $nuevoUserId);
             try {
                 $pdo->exec("
@@ -686,29 +795,38 @@ class RegistroMedicoPublicoController {
                         INDEX `idx_mm_med_key` (`medico_id`, `meta_key`)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                 ");
-                $stmtMeta = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value) VALUES (:mid, :k, :v)");
-                $stmtMeta->execute([':mid' => $nuevoUserId, ':k' => 'biolink_slug', ':v' => $slugBiolink]);
-                $stmtMeta->execute([':mid' => $nuevoUserId, ':k' => 'slug', ':v' => $slugBiolink]);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'biolink_slug', $slugBiolink);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'slug', $slugBiolink);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'ocupacion', $ocupacion);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'especialidad', $especialidad);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'universidad', $universidad);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'mpps', $mpps);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'cmm', $cmm);
+                self::guardarMetaMedico($pdo, $nuevoUserId, 'rif', $rif);
             } catch (Exception $e) {}
 
             $pdo->commit();
 
             $usuarioData = [
-                'id'           => $nuevoUserId,
-                'user_id'      => $nuevoUserId,
-                'nombre'       => $nombre,
-                'apellido'     => $apellido,
-                'cedula'       => $cedula,
-                'whatsapp'     => $whatsapp,
-                'email'        => $email,
-                'sexo'         => $sexo,
-                'especialidad' => $especialidad,
-                'mpps'         => $mpps,
-                'cmm'          => $cmm,
-                'rol_medico'   => 'medico',
-                'rol'          => 'medico',
-                'biolink_slug' => $slugBiolink,
-                'suscripcion'  => [
+                'id'               => $nuevoUserId,
+                'user_id'          => $nuevoUserId,
+                'nombre'           => $nombre,
+                'segundo_nombre'   => $segundoNombre,
+                'apellido'         => $apellido,
+                'segundo_apellido' => $segundoApellido,
+                'cedula'           => $cedula,
+                'whatsapp'         => $whatsapp,
+                'email'            => $email,
+                'sexo'             => $sexo,
+                'ocupacion'        => $ocupacion,
+                'especialidad'     => $especialidad,
+                'universidad'      => $universidad,
+                'mpps'             => $mpps,
+                'cmm'              => $cmm,
+                'rol_medico'       => 'medico',
+                'rol'              => 'medico',
+                'biolink_slug'     => $slugBiolink,
+                'suscripcion'      => [
                     'plan_nombre'       => 'Plan Básico',
                     'precio_usd'        => 25.00,
                     'duracion_dias'     => 30,
@@ -723,7 +841,7 @@ class RegistroMedicoPublicoController {
             http_response_code(201);
             echo json_encode([
                 "status"      => "success",
-                "mensaje"     => "¡Registro médico completado! Tu prueba gratuita de 30 días del Plan Básico ($25/mes) ya está activa.",
+                "mensaje"     => "¡Registro de Médicos completado! Tu prueba gratuita de 30 días del Plan Básico ($25/mes) ya está activa.",
                 "token"       => base64_encode('ginevapp_med_' . $nuevoUserId . '_' . time()),
                 "usuario"     => $usuarioData,
                 "suscripcion" => $usuarioData['suscripcion']
