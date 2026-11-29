@@ -20,7 +20,7 @@ class MasterAdminController
             exit;
         }
 
-        $stmt = $pdo->prepare("SELECT rol_medico, estatus FROM gm_usuarios_extendidos WHERE user_id = :uid LIMIT 1");
+        $stmt = $this->db->prepare("SELECT id, rol FROM gm_usuarios WHERE id = ? LIMIT 1");
         $stmt->execute([':uid' => $masterId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
