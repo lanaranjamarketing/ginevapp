@@ -67,6 +67,7 @@ if (file_exists(__DIR__ . '/../src/Controllers/PresupuestoController.php')) {
 require_once __DIR__ . '/../src/Controllers/AjustesMedicoController.php';
 require_once __DIR__ . '/../src/Controllers/FirmaMedicoController.php';
 require_once __DIR__ . '/../src/Controllers/BiolinkController.php';
+require_once __DIR__ . '/../src/Controllers/RegistroMedicoPublicoController.php';
 
 use App\Controllers\FirmaMedicoController;
 use App\Controllers\CatalogoController;
@@ -81,6 +82,7 @@ use App\Controllers\FinanzaServicioController;
 use App\Controllers\PresupuestoController;
 use App\Controllers\AjustesMedicoController;
 use App\Controllers\BiolinkController;
+use App\Controllers\RegistroMedicoPublicoController;
 use App\Documentos\ValidadorInformePublico;
 use App\Documentos\FacturaPdfGenerator;
 use App\Documentos\PresupuestoPdfGenerator;
@@ -117,6 +119,9 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/publico/biolink/verificar-whatsapp",
             "POST /api/publico/biolink/agendar",
             "POST /api/publico/biolink/presupuesto",
+            "POST /api/publico/registro-medico/validar-sacs",
+            "POST /api/publico/registro-medico/enviar-otp",
+            "POST /api/publico/registro-medico/completar",
             "GET /api/marketplace/medicos",
             "GET /api/pacientes",
             "POST /api/pacientes",
@@ -209,6 +214,15 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/publico/biolink/presupuesto' && $method === 'POST') {
     BiolinkController::solicitarPresupuesto($input);
+
+} elseif ($uri === '/api/publico/registro-medico/validar-sacs' && $method === 'POST') {
+    RegistroMedicoPublicoController::validarMedicoSacs($input);
+
+} elseif ($uri === '/api/publico/registro-medico/enviar-otp' && $method === 'POST') {
+    RegistroMedicoPublicoController::enviarOtpMedico($input);
+
+} elseif ($uri === '/api/publico/registro-medico/completar' && $method === 'POST') {
+    RegistroMedicoPublicoController::completarRegistroMedico($input);
 
 } elseif ($uri === '/api/marketplace/medicos' && $method === 'GET') {
     CitaController::listarMarketplace();
