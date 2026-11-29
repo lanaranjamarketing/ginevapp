@@ -43,6 +43,17 @@ class RegistroMedicoPublicoController {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             ");
 
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `gm_medico_meta` (
+                    `id` INT AUTO_INCREMENT PRIMARY KEY,
+                    `medico_id` INT NOT NULL,
+                    `meta_key` VARCHAR(100) NOT NULL,
+                    `meta_value` LONGTEXT NULL,
+                    `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY `idx_medico_key` (`medico_id`, `meta_key`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            ");
+
             $cols = $pdo->query("SHOW COLUMNS FROM gm_usuarios_extendidos")->fetchAll(PDO::FETCH_COLUMN);
             $columnasNuevas = [
                 'segundo_nombre'   => "VARCHAR(100) DEFAULT NULL",
@@ -453,7 +464,6 @@ class RegistroMedicoPublicoController {
         try {
             $cols = $pdo->query("SHOW COLUMNS FROM `gm_configuracion`")->fetchAll(PDO::FETCH_COLUMN);
 
-            // Estructura clave / valor (AuthController)
             if (in_array('clave', $cols, true) && in_array('valor', $cols, true)) {
                 $stmt = $pdo->query("
                     SELECT `clave`, `valor`
@@ -466,7 +476,6 @@ class RegistroMedicoPublicoController {
                 $key  = trim((string)($kv['evolution_apikey'] ?? ''));
             }
 
-            // Estructura por columnas directas (evolution_url, evolution_instance, evolution_apikey)
             if ($url === '' || $inst === '' || $key === '') {
                 $row = $pdo->query("SELECT * FROM `gm_configuracion` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
                 if ($row) {
@@ -483,7 +492,6 @@ class RegistroMedicoPublicoController {
             }
         } catch (Exception $e) {}
 
-        // Respaldo en variables de entorno solo si en BD algún campo quedó vacío
         if ($url === '') {
             $url = trim((string)(getenv('EVOLUTION_URL') ?: getenv('EVOLUTION_API_URL') ?: ''));
         }
@@ -634,12 +642,21 @@ class RegistroMedicoPublicoController {
         return $slugFinal;
     }
 
+    /**
+     * Guarda metadatos siguiendo exactamente el patrón de gm_medico_meta
+     * (id, medico_id, meta_key, meta_value, updated_at) como el médico 1001.
+     */
     private static function guardarMetaMedico(PDO $pdo, int $medicoId, string $key, string $value): void {
-        if ($value === '') return;
-        $stmtDel = $pdo->prepare("DELETE FROM gm_medico_meta WHERE medico_id = :mid AND meta_key = :k");
-        $stmtDel->execute([':mid' => $medicoId, ':k' => $key]);
-        $stmtIns = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value) VALUES (:mid, :k, :v)");
-        $stmtIns->execute([':mid' => $medicoId, ':k' => $key, ':v' => $value]);
+        $stmt = $pdo->prepare("
+            INSERT INTO `gm_medico_meta` (`medico_id`, `meta_key`, `meta_value`)
+            VALUES (:mid, :k, :v)
+            ON DUPLICATE KEY UPDATE `meta_value` = VALUES(`meta_value`)
+        ");
+        $stmt->execute([
+            ':mid' => $medicoId,
+            ':k'   => $key,
+            ':v'   => $value
+        ]);
     }
 
     /**
@@ -667,10 +684,17 @@ class RegistroMedicoPublicoController {
             $universidad     = trim((string)($input['universidad'] ?? ''));
             $mpps            = trim((string)($input['mpps'] ?? ''));
             $cmm             = trim((string)($input['cmm'] ?? ''));
-            $rifTipo         = strtoupper(trim((string)($input['rif_tipo'] ?? '')));
+            $rifTipo         = strtoupper(trim((string)($input['rif_tipo'] ?? 'V')));
+            if (!in_array($rifTipo, ['V', 'E', 'J', 'G'], true)) {
+                $rifTipo = 'V';
+            }
             $rifNumero       = preg_replace('/\D+/', '', (string)($input['rif_numero'] ?? ''));
             $rifRaw          = strtoupper(trim((string)($input['rif'] ?? '')));
-            $rif             = $rifNumero !== '' ? (($rifTipo !== '' ? $rifTipo : 'V') . '-' . $rifNumero) : $rifRaw;
+            if ($rifNumero === '' && preg_match('/^([VEJG])\-?(\d+)$/', $rifRaw, $mRif)) {
+                $rifTipo   = $mRif[1];
+                $rifNumero = $mRif[2];
+            }
+            $rif             = $rifNumero !== '' ? ($rifTipo . '-' . $rifNumero) : $rifRaw;
             $email           = trim((string)($input['email'] ?? ''));
             $codigoPais      = trim((string)($input['codigo_pais'] ?? '58'));
             $whatsapp        = self::normalizarWhatsapp($codigoPais, (string)($input['whatsapp'] ?? ''));
@@ -743,7 +767,8 @@ class RegistroMedicoPublicoController {
                 $fechaNac = null;
             }
 
-            $maxUserId = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 100) FROM gm_usuarios_extendidos")->fetchColumn();
+            // Correlativo de médicos partiendo desde 1000 (1001, 1002, ...)
+            $maxUserId = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 1000) FROM gm_usuarios_extendidos")->fetchColumn();
             $nuevoUserId = $maxUserId + 1;
 
             $sqlIns = "INSERT INTO gm_usuarios_extendidos (
@@ -757,7 +782,7 @@ class RegistroMedicoPublicoController {
                 :nom, :snom, :ape, :sape,
                 :edad, :sexo, :fnac,
                 :pais, :ocup, :esp, :univ, :mpps, :cmm, :rif,
-                :email, 'medico', :sacs
+                :email, 'gm_medico', :sacs
             )";
             $pdo->prepare($sqlIns)->execute([
                 ':uid'     => $nuevoUserId,
@@ -801,26 +826,23 @@ class RegistroMedicoPublicoController {
             ]);
 
             $slugBiolink = self::generarSlugBiolink($pdo, $sexo, $nombre, $apellido, $nuevoUserId);
-            try {
-                $pdo->exec("
-                    CREATE TABLE IF NOT EXISTS `gm_medico_meta` (
-                        `id` mediumint(9) NOT NULL AUTO_INCREMENT,
-                        `medico_id` bigint(20) NOT NULL,
-                        `meta_key` varchar(120) NOT NULL,
-                        `meta_value` longtext DEFAULT NULL,
-                        PRIMARY KEY (`id`),
-                        INDEX `idx_mm_med_key` (`medico_id`, `meta_key`)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-                ");
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'biolink_slug', $slugBiolink);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'slug', $slugBiolink);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'ocupacion', $ocupacion);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'especialidad', $especialidad);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'universidad', $universidad);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'mpps', $mpps);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'cmm', $cmm);
-                self::guardarMetaMedico($pdo, $nuevoUserId, 'rif', $rif);
-            } catch (Exception $e) {}
+
+            // Guardar metadatos en gm_medico_meta siguiendo el patrón exacto del médico 1001
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'mpps', $mpps);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'cmm', $cmm);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'ocupacion', $ocupacion);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'especialidad', $especialidad);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'universidad', $universidad);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'segundo_nombre', $segundoNombre);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'segundo_apellido', $segundoApellido);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'rif_tipo', $rifTipo);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'rif_num', $rifNumero);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'pais_fiscal', $pais);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'inicio_factura', '1');
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'numero_control', '1');
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'inicio_presupuesto', '1');
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'biolink_slug', $slugBiolink);
+            self::guardarMetaMedico($pdo, $nuevoUserId, 'slug', $slugBiolink);
 
             $pdo->commit();
 
@@ -841,8 +863,10 @@ class RegistroMedicoPublicoController {
                 'mpps'             => $mpps,
                 'cmm'              => $cmm,
                 'rif'              => $rif,
-                'rol_medico'       => 'medico',
-                'rol'              => 'medico',
+                'rif_tipo'         => $rifTipo,
+                'rif_num'          => $rifNumero,
+                'rol_medico'       => 'gm_medico',
+                'rol'              => 'gm_medico',
                 'biolink_slug'     => $slugBiolink,
                 'suscripcion'      => [
                     'plan_nombre'       => 'Plan Básico',
