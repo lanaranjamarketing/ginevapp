@@ -50,6 +50,7 @@ register_shutdown_function(function () {
 });
 
 require_once __DIR__ . '/../src/Config/Database.php';
+require_once __DIR__ . '/../src/Services/MailerService.php';
 require_once __DIR__ . '/../src/Documentos/InformeMedicoPdfGenerator.php';
 require_once __DIR__ . '/../src/Documentos/ValidadorInformePublico.php';
 require_once __DIR__ . '/../src/Documentos/FacturaPdfGenerator.php';
@@ -72,6 +73,7 @@ require_once __DIR__ . '/../src/Controllers/AjustesMedicoController.php';
 require_once __DIR__ . '/../src/Controllers/FirmaMedicoController.php';
 require_once __DIR__ . '/../src/Controllers/BiolinkController.php';
 require_once __DIR__ . '/../src/Controllers/RegistroMedicoPublicoController.php';
+require_once __DIR__ . '/../src/Controllers/MasterAdminController.php';
 
 use App\Controllers\FirmaMedicoController;
 use App\Controllers\CatalogoController;
@@ -87,6 +89,7 @@ use App\Controllers\PresupuestoController;
 use App\Controllers\AjustesMedicoController;
 use App\Controllers\BiolinkController;
 use App\Controllers\RegistroMedicoPublicoController;
+use App\Controllers\MasterAdminController;
 use App\Documentos\ValidadorInformePublico;
 use App\Documentos\FacturaPdfGenerator;
 use App\Documentos\PresupuestoPdfGenerator;
@@ -203,7 +206,23 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/medico/asistentes",
             "DELETE /api/medico/asistentes",
             "POST /api/medico/avatar",
-            "GET /api/medico/avatar/ver"
+            "GET /api/medico/avatar/ver",
+            "GET /api/master/resumen",
+            "GET /api/master/usuarios",
+            "POST /api/master/usuarios",
+            "POST /api/master/usuarios/estado",
+            "DELETE /api/master/usuarios",
+            "GET /api/master/configuracion",
+            "POST /api/master/notificaciones",
+            "POST /api/master/notificaciones/test-whatsapp",
+            "POST /api/master/notificaciones/test-email",
+            "POST /api/master/tema",
+            "GET /api/master/planes",
+            "POST /api/master/planes",
+            "DELETE /api/master/planes",
+            "GET /api/master/suscripciones",
+            "POST /api/master/suscripciones",
+            "POST /api/master/suscripciones/estado"
         ]
     ], JSON_UNESCAPED_UNICODE);
 
@@ -493,6 +512,57 @@ if ($uri === '/' || $uri === '/api') {
     }
     http_response_code(404);
     exit;
+
+// =========================================================================
+// RUTAS EXCLUSIVAS DEL MASTER ADMIN (gm_masteradmin)
+// =========================================================================
+} elseif ($uri === '/api/master/resumen' && $method === 'GET') {
+    MasterAdminController::obtenerResumen();
+
+} elseif ($uri === '/api/master/usuarios' && $method === 'GET') {
+    MasterAdminController::listarUsuarios();
+
+} elseif ($uri === '/api/master/usuarios' && $method === 'POST') {
+    MasterAdminController::guardarUsuario($input);
+
+} elseif ($uri === '/api/master/usuarios/estado' && $method === 'POST') {
+    MasterAdminController::cambiarEstadoUsuario($input);
+
+} elseif ($uri === '/api/master/usuarios' && $method === 'DELETE') {
+    MasterAdminController::eliminarUsuario();
+
+} elseif ($uri === '/api/master/configuracion' && $method === 'GET') {
+    MasterAdminController::obtenerConfiguracion();
+
+} elseif ($uri === '/api/master/notificaciones' && $method === 'POST') {
+    MasterAdminController::guardarNotificaciones($input);
+
+} elseif ($uri === '/api/master/notificaciones/test-whatsapp' && $method === 'POST') {
+    MasterAdminController::probarWhatsapp($input);
+
+} elseif ($uri === '/api/master/notificaciones/test-email' && $method === 'POST') {
+    MasterAdminController::probarEmail($input);
+
+} elseif ($uri === '/api/master/tema' && $method === 'POST') {
+    MasterAdminController::guardarTema($input);
+
+} elseif ($uri === '/api/master/planes' && $method === 'GET') {
+    MasterAdminController::listarPlanes();
+
+} elseif ($uri === '/api/master/planes' && $method === 'POST') {
+    MasterAdminController::guardarPlan($input);
+
+} elseif ($uri === '/api/master/planes' && $method === 'DELETE') {
+    MasterAdminController::eliminarPlan();
+
+} elseif ($uri === '/api/master/suscripciones' && $method === 'GET') {
+    MasterAdminController::listarSuscripciones();
+
+} elseif ($uri === '/api/master/suscripciones' && $method === 'POST') {
+    MasterAdminController::asignarSuscripcion($input);
+
+} elseif ($uri === '/api/master/suscripciones/estado' && $method === 'POST') {
+    MasterAdminController::cambiarEstadoSuscripcion($input);
 
 } else {
     http_response_code(404);

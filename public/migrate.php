@@ -67,10 +67,12 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         "INSERT IGNORE INTO `gm_tipo_usuario` (`nombre`, `slug`) VALUES
+            ('Master Admin', 'gm_masteradmin'),
             ('Administrador', 'admin'),
-            ('Médico', 'medico'),
-            ('Asistente', 'asistente'),
-            ('Paciente', 'paciente');",
+            ('Médico', 'gm_medico'),
+            ('Asistente', 'gm_asistente'),
+            ('Laboratorio', 'gm_laboratorio'),
+            ('Paciente', 'gm_paciente');",
 
         "CREATE TABLE IF NOT EXISTS `gm_tipo_identificacion` (
             `id` int(11) NOT NULL AUTO_INCREMENT,
@@ -121,8 +123,8 @@ try {
             `segundo_nombre` varchar(100) DEFAULT NULL,
             `apellido` varchar(100) NOT NULL,
             `segundo_apellido` varchar(100) DEFAULT NULL,
-            `edad` int(3) NOT NULL,
-            `sexo` varchar(20) NOT NULL,
+            `edad` int(3) NOT NULL DEFAULT 0,
+            `sexo` varchar(20) NOT NULL DEFAULT 'Femenino',
             `fecha_nacimiento` date DEFAULT NULL,
             `ocupacion` varchar(150) DEFAULT NULL,
             `peso` decimal(5,2) DEFAULT 0.00,
@@ -138,7 +140,12 @@ try {
             `redes_sociales` text DEFAULT NULL,
             `email` varchar(100) NOT NULL,
             `rol_medico` varchar(30) NOT NULL,
-            PRIMARY KEY (`id`)
+            `medico_id` bigint(20) DEFAULT NULL,
+            `estatus` varchar(30) NOT NULL DEFAULT 'activo',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_rol_medico` (`rol_medico`),
+            INDEX `idx_medico_vinculado` (`medico_id`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         "CREATE TABLE IF NOT EXISTS `gm_medico_meta` (
@@ -244,6 +251,7 @@ try {
             `historia_id` mediumint(9) DEFAULT NULL,
             `paciente_id` bigint(20) DEFAULT NULL,
             `medico_id` bigint(20) DEFAULT NULL,
+            `laboratorio_id` bigint(20) DEFAULT NULL,
             `tipo_examen` varchar(150) NOT NULL,
             `responsable_carga` varchar(30) NOT NULL DEFAULT 'medico',
             `descripcion_solicitud` text DEFAULT NULL,
@@ -371,7 +379,47 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         // =========================================================================
-        // 3. TABLA DE CONFIGURACIÓN GLOBAL Y TOKENS DINÁMICOS DE TEMA
+        // 3. TABLAS MAESTRAS DE PLANES Y SUSCRIPCIONES (MASTER ADMIN)
+        // =========================================================================
+        "CREATE TABLE IF NOT EXISTS `gm_planes` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `nombre` varchar(120) NOT NULL,
+            `descripcion` text DEFAULT NULL,
+            `rol_objetivo` varchar(30) NOT NULL DEFAULT 'gm_medico',
+            `precio_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+            `duracion_dias` int(5) NOT NULL DEFAULT 30,
+            `limite_pacientes` int(11) NOT NULL DEFAULT 0,
+            `limite_citas_mes` int(11) NOT NULL DEFAULT 0,
+            `limite_asistentes` int(5) NOT NULL DEFAULT 1,
+            `caracteristicas_json` longtext DEFAULT NULL,
+            `destacado` tinyint(1) NOT NULL DEFAULT 0,
+            `estado` varchar(20) NOT NULL DEFAULT 'activo',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        "CREATE TABLE IF NOT EXISTS `gm_suscripciones` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `usuario_id` bigint(20) NOT NULL,
+            `plan_id` int(11) NOT NULL,
+            `fecha_inicio` date NOT NULL,
+            `fecha_fin` date NOT NULL,
+            `monto_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+            `metodo_pago` varchar(60) DEFAULT 'Transferencia / Zelle',
+            `referencia_pago` varchar(120) DEFAULT NULL,
+            `notas` text DEFAULT NULL,
+            `estatus` varchar(30) NOT NULL DEFAULT 'activa',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_suscripcion_usuario` (`usuario_id`),
+            INDEX `idx_suscripcion_plan` (`plan_id`),
+            INDEX `idx_suscripcion_estatus` (`estatus`, `fecha_fin`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        // =========================================================================
+        // 4. TABLA DE CONFIGURACIÓN GLOBAL, SMTP, OTP Y TOKENS DINÁMICOS DE TEMA
         // =========================================================================
         "CREATE TABLE IF NOT EXISTS `gm_configuracion` (
             `id` int(11) NOT NULL AUTO_INCREMENT,
@@ -393,6 +441,19 @@ try {
     $pdo->exec("ALTER TABLE `gm_cuentas_por_cobrar` MODIFY COLUMN `fecha_vencimiento` date DEFAULT NULL");
     $pdo->exec("ALTER TABLE `gm_cuentas_por_cobrar` MODIFY COLUMN `descripcion` varchar(255) NOT NULL DEFAULT ''");
 
+    // Asegurar columnas de administración global en gm_usuarios_extendidos
+    $colsUsuarios = [
+        'medico_id'  => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `medico_id` bigint(20) DEFAULT NULL AFTER `rol_medico`",
+        'estatus'    => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `estatus` varchar(30) NOT NULL DEFAULT 'activo' AFTER `medico_id`",
+        'created_at' => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `created_at` datetime DEFAULT CURRENT_TIMESTAMP AFTER `estatus`",
+    ];
+    foreach ($colsUsuarios as $col => $alterSql) {
+        $chk = $pdo->query("SHOW COLUMNS FROM `gm_usuarios_extendidos` LIKE '$col'");
+        if ($chk && !$chk->fetch()) {
+            $pdo->exec($alterSql);
+        }
+    }
+
     // Asegurar columnas de financiamiento en gm_servicios si ya existía previamente
     $colsServicios = [
         'estado'                 => "ALTER TABLE `gm_servicios` ADD COLUMN `estado` varchar(20) DEFAULT 'activo'",
@@ -407,7 +468,7 @@ try {
         }
     }
 
-    // Asegurar TODAS las columnas posibles en gm_cuentas_por_cobrar (incluyendo cita_id y servicio_id)
+    // Asegurar TODAS las columnas posibles en gm_cuentas_por_cobrar
     $colsCxc = [
         'cita_id'             => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `cita_id` mediumint(9) DEFAULT NULL AFTER `paciente_id`",
         'servicio_id'         => "ALTER TABLE `gm_cuentas_por_cobrar` ADD COLUMN `servicio_id` mediumint(9) DEFAULT NULL AFTER `cita_id`",
@@ -480,12 +541,13 @@ try {
         }
     }
 
-    // Asegurar soporte de exámenes independientes, múltiples adjuntos, responsable_carga y observaciones_dr en gm_historias_examenes
+    // Asegurar soporte de exámenes independientes, laboratorio_id y adjuntos en gm_historias_examenes
     $pdo->exec("ALTER TABLE `gm_historias_examenes` MODIFY COLUMN `historia_id` mediumint(9) DEFAULT NULL");
     $pdo->exec("ALTER TABLE `gm_historias_examenes` MODIFY COLUMN `archivo_adjunto_url` text DEFAULT NULL");
     $colsExamenes = [
         'paciente_id'       => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `paciente_id` bigint(20) DEFAULT NULL AFTER `historia_id`",
         'medico_id'         => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `medico_id` bigint(20) DEFAULT NULL AFTER `paciente_id`",
+        'laboratorio_id'    => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `laboratorio_id` bigint(20) DEFAULT NULL AFTER `medico_id`",
         'responsable_carga' => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `responsable_carga` varchar(30) NOT NULL DEFAULT 'medico' AFTER `tipo_examen`",
         'observaciones'     => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `observaciones` text DEFAULT NULL AFTER `descripcion_solicitud`",
         'observaciones_dr'  => "ALTER TABLE `gm_historias_examenes` ADD COLUMN `observaciones_dr` text DEFAULT NULL AFTER `observaciones`",
@@ -508,16 +570,93 @@ try {
           AND (e.paciente_id IS NULL OR e.medico_id IS NULL)
     ");
 
-    // Poblar configuración inicial (Evolution API + Tokens de Diseño GinevApp)
+    // Poblar planes base iniciales si gm_planes está vacía
+    $countPlanes = (int)$pdo->query("SELECT COUNT(*) FROM `gm_planes`")->fetchColumn();
+    if ($countPlanes === 0) {
+        $insPlan = $pdo->prepare("INSERT INTO `gm_planes` 
+            (`nombre`, `descripcion`, `rol_objetivo`, `precio_usd`, `duracion_dias`, `limite_pacientes`, `limite_citas_mes`, `limite_asistentes`, `caracteristicas_json`, `destacado`, `estado`) 
+            VALUES (:nom, :desc, :rol, :precio, :dias, :lpac, :lcitas, :lasis, :caract, :dest, 'activo')");
+
+        $planesBase = [
+            [
+                'Plan Básico Médico',
+                'Ideal para consultorios individuales que inician su digitalización.',
+                'gm_medico',
+                29.00,
+                30,
+                100,
+                80,
+                1,
+                json_encode(['Agenda digital', 'Historias clínicas con QR', '1 Asistente incluido', 'Soporte estándar'], JSON_UNESCAPED_UNICODE),
+                0
+            ],
+            [
+                'Plan Profesional Especialista',
+                'Gestión clínica ilimitada con facturación, presupuestos y cuentas por cobrar.',
+                'gm_medico',
+                59.00,
+                30,
+                0,
+                0,
+                3,
+                json_encode(['Pacientes y citas ilimitadas', 'Facturación y Presupuestos PDF', 'Cuentas por Cobrar y Tasa BCV', 'Hasta 3 Asistentes', 'Recordatorios WhatsApp y Email'], JSON_UNESCAPED_UNICODE),
+                1
+            ],
+            [
+                'Plan Laboratorio Aliado',
+                'Para centros diagnósticos y laboratorios clínicos conectados al ecosistema.',
+                'gm_laboratorio',
+                79.00,
+                30,
+                0,
+                0,
+                5,
+                json_encode(['Recepción digital de órdenes médicas', 'Carga de resultados PDF con notificación automática', 'Panel multi-bioanalista', 'Soporte prioritario'], JSON_UNESCAPED_UNICODE),
+                0
+            ]
+        ];
+
+        foreach ($planesBase as $p) {
+            $insPlan->execute([
+                ':nom'    => $p[0],
+                ':desc'   => $p[1],
+                ':rol'    => $p[2],
+                ':precio' => $p[3],
+                ':dias'   => $p[4],
+                ':lpac'   => $p[5],
+                ':lcitas' => $p[6],
+                ':lasis'  => $p[7],
+                ':caract' => $p[8],
+                ':dest'   => $p[9]
+            ]);
+        }
+    }
+
+    // Poblar configuración inicial (Evolution API + Email SMTP + Tokens de Diseño GinevApp)
     $stmtConfig = $pdo->prepare("INSERT INTO `gm_configuracion` (`clave`, `valor`, `descripcion`)
         VALUES (:clave, :valor, :descripcion)
         ON DUPLICATE KEY UPDATE `descripcion` = VALUES(`descripcion`)");
 
     $configuracionesIniciales = [
+        // WhatsApp OTP (Evolution API)
+        ['whatsapp_otp_activo', '1', 'Activar envío de notificaciones y OTP por WhatsApp'],
         ['evolution_url', 'https://auto-evolution-api.tidwyf.easypanel.host', 'Server URL (Evolution API)'],
         ['evolution_instance', 'la naranja', 'Instancia de Evolution API'],
         ['evolution_apikey', '429683C4C977415CAAFCCE10F7D57E11', 'API Key de Evolution API'],
-        ['whatsapp_plantilla_otp', 'Su código de acceso es: {codigo}', 'Plantilla del Mensaje OTP'],
+        ['whatsapp_plantilla_otp', 'Su código de acceso es: {codigo}', 'Plantilla del Mensaje OTP WhatsApp'],
+
+        // Correo Electrónico (SMTP)
+        ['smtp_activo', '0', 'Activar envío de notificaciones y OTP por Email SMTP'],
+        ['smtp_host', '', 'Servidor SMTP (ej: smtp.gmail.com o mail.tudominio.com)'],
+        ['smtp_port', '465', 'Puerto SMTP (465 SSL / 587 TLS)'],
+        ['smtp_encryption', 'ssl', 'Encriptación SMTP (ssl, tls, none)'],
+        ['smtp_user', '', 'Usuario / Correo de autenticación SMTP'],
+        ['smtp_pass', '', 'Contraseña o App Password SMTP'],
+        ['smtp_from_email', 'notificaciones@ginevapp.com', 'Correo remitente (From Email)'],
+        ['smtp_from_name', 'GinevApp Sistema Médico', 'Nombre remitente (From Name)'],
+        ['email_plantilla_otp', 'Hola {nombre}, tu código de verificación es: {codigo}. Expira en 5 minutos.', 'Plantilla de correo OTP'],
+
+        // Tokens de Diseño y Paleta de Colores del Sistema
         ['theme_primary', '#C2186B', 'Color Primario (Botones y Acentos)'],
         ['theme_primary_dark', '#4A0E2E', 'Color Oscuro (Barra Superior Web)'],
         ['theme_secondary', '#F45D5D', 'Color Secundario / Degradado'],
@@ -537,7 +676,7 @@ try {
 
     echo json_encode([
         "status" => "success",
-        "mensaje" => "¡Todas las tablas del sistema médico, financiamiento en servicios, cuentas por cobrar, presupuestos, facturación y configuración dinámica fueron creados y actualizados exitosamente!"
+        "mensaje" => "¡Todas las tablas del sistema médico, Master Admin, SMTP, Planes, Suscripciones y configuración dinámica fueron creados y actualizados exitosamente!"
     ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
 
 } catch (PDOException $e) {

@@ -1,0 +1,873 @@
+<?php
+namespace App\Controllers;
+
+use App\Config\Database;
+use App\Services\MailerService;
+use PDO;
+
+class MasterAdminController
+{
+    /**
+     * Valida que la petición provenga de un usuario con rol gm_masteradmin.
+     */
+    private static function validarMasterAdmin(PDO $pdo, array $input = []): int
+    {
+        $masterId = (int)($_GET['master_id'] ?? $_GET['user_id'] ?? $input['master_id'] ?? $input['user_id'] ?? 0);
+
+        if ($masterId <= 0) {
+            http_response_code(401);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Se requiere autenticación de Master Admin (master_id).'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $stmt = $pdo->prepare("SELECT rol_medico, estatus FROM gm_usuarios_extendidos WHERE user_id = :uid LIMIT 1");
+        $stmt->execute([':uid' => $masterId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$row || $row['rol_medico'] !== 'gm_masteradmin') {
+            http_response_code(403);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Acceso denegado: permisos exclusivos de gm_masteradmin.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        if (($row['estatus'] ?? 'activo') === 'suspendido') {
+            http_response_code(403);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Esta cuenta Master Admin está suspendida.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        return $masterId;
+    }
+
+    /**
+     * Asegura que existan las columnas/tablas necesarias incluso si no se ha corrido migrate.php.
+     */
+    private static function asegurarEstructura(PDO $pdo): void
+    {
+        $cols = [
+            'medico_id'  => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `medico_id` bigint(20) DEFAULT NULL AFTER `rol_medico`",
+            'estatus'    => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `estatus` varchar(30) NOT NULL DEFAULT 'activo' AFTER `medico_id`",
+            'created_at' => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `created_at` datetime DEFAULT CURRENT_TIMESTAMP AFTER `estatus`",
+        ];
+        foreach ($cols as $col => $sql) {
+            $chk = $pdo->query("SHOW COLUMNS FROM `gm_usuarios_extendidos` LIKE '$col'");
+            if ($chk && !$chk->fetch()) {
+                $pdo->exec($sql);
+            }
+        }
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS `gm_planes` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `nombre` varchar(120) NOT NULL,
+            `descripcion` text DEFAULT NULL,
+            `rol_objetivo` varchar(30) NOT NULL DEFAULT 'gm_medico',
+            `precio_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+            `duracion_dias` int(5) NOT NULL DEFAULT 30,
+            `limite_pacientes` int(11) NOT NULL DEFAULT 0,
+            `limite_citas_mes` int(11) NOT NULL DEFAULT 0,
+            `limite_asistentes` int(5) NOT NULL DEFAULT 1,
+            `caracteristicas_json` longtext DEFAULT NULL,
+            `destacado` tinyint(1) NOT NULL DEFAULT 0,
+            `estado` varchar(20) NOT NULL DEFAULT 'activo',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS `gm_suscripciones` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `usuario_id` bigint(20) NOT NULL,
+            `plan_id` int(11) NOT NULL,
+            `fecha_inicio` date NOT NULL,
+            `fecha_fin` date NOT NULL,
+            `monto_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+            `metodo_pago` varchar(60) DEFAULT 'Transferencia / Zelle',
+            `referencia_pago` varchar(120) DEFAULT NULL,
+            `notas` text DEFAULT NULL,
+            `estatus` varchar(30) NOT NULL DEFAULT 'activa',
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+    }
+
+    // =========================================================================
+    // 1. RESUMEN EJECUTIVO / KPIs DEL SISTEMA
+    // =========================================================================
+    public static function obtenerResumen(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $conteos = [
+            'pacientes'    => 0,
+            'medicos'      => 0,
+            'asistentes'   => 0,
+            'laboratorios' => 0,
+            'pendientes'   => 0,
+        ];
+
+        $stmtRoles = $pdo->query("SELECT rol_medico, estatus, COUNT(*) as total FROM gm_usuarios_extendidos GROUP BY rol_medico, estatus");
+        while ($r = $stmtRoles->fetch(PDO::FETCH_ASSOC)) {
+            $rol = $r['rol_medico'];
+            $tot = (int)$r['total'];
+            if (in_array($rol, ['gm_paciente', 'paciente'], true)) {
+                $conteos['pacientes'] += $tot;
+            } elseif (in_array($rol, ['gm_medico', 'medico'], true)) {
+                $conteos['medicos'] += $tot;
+            } elseif (in_array($rol, ['gm_asistente', 'asistente'], true)) {
+                $conteos['asistentes'] += $tot;
+            } elseif (in_array($rol, ['gm_laboratorio', 'laboratorio'], true)) {
+                $conteos['laboratorios'] += $tot;
+            }
+            if (($r['estatus'] ?? 'activo') === 'pendiente') {
+                $conteos['pendientes'] += $tot;
+            }
+        }
+
+        $totalCitas = (int)$pdo->query("SELECT COUNT(*) FROM gm_citas")->fetchColumn();
+        $suscripcionesActivas = (int)$pdo->query("SELECT COUNT(*) FROM gm_suscripciones WHERE estatus = 'activa' AND fecha_fin >= CURDATE()")->fetchColumn();
+        $ingresosSuscripciones = (float)$pdo->query("SELECT COALESCE(SUM(monto_usd), 0) FROM gm_suscripciones WHERE estatus IN ('activa', 'vencida')")->fetchColumn();
+
+        echo json_encode([
+            'status' => 'success',
+            'kpis'   => [
+                'pacientes'              => $conteos['pacientes'],
+                'medicos'                => $conteos['medicos'],
+                'asistentes'             => $conteos['asistentes'],
+                'laboratorios'           => $conteos['laboratorios'],
+                'pendientes_aprobacion'  => $conteos['pendientes'],
+                'total_citas'            => $totalCitas,
+                'suscripciones_activas'  => $suscripcionesActivas,
+                'ingresos_planes_usd'    => round($ingresosSuscripciones, 2),
+            ]
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    // =========================================================================
+    // 2. GESTIÓN DE PACIENTES, MÉDICOS, ASISTENTES Y LABORATORIOS
+    // =========================================================================
+    public static function listarUsuarios(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $rolFiltro = trim($_GET['rol'] ?? '');
+        $busqueda  = trim($_GET['q'] ?? '');
+        $estatus   = trim($_GET['estatus'] ?? '');
+
+        $where = ["1=1"];
+        $params = [];
+
+        if ($rolFiltro !== '') {
+            if ($rolFiltro === 'gm_paciente') {
+                $where[] = "u.rol_medico IN ('gm_paciente', 'paciente')";
+            } elseif ($rolFiltro === 'gm_medico') {
+                $where[] = "u.rol_medico IN ('gm_medico', 'medico')";
+            } elseif ($rolFiltro === 'gm_asistente') {
+                $where[] = "u.rol_medico IN ('gm_asistente', 'asistente')";
+            } elseif ($rolFiltro === 'gm_laboratorio') {
+                $where[] = "u.rol_medico IN ('gm_laboratorio', 'laboratorio')";
+            } else {
+                $where[] = "u.rol_medico = :rol";
+                $params[':rol'] = $rolFiltro;
+            }
+        }
+
+        if ($estatus !== '') {
+            $where[] = "COALESCE(u.estatus, 'activo') = :estatus";
+            $params[':estatus'] = $estatus;
+        }
+
+        if ($busqueda !== '') {
+            $where[] = "(u.nombre LIKE :q OR u.apellido LIKE :q OR u.cedula LIKE :q OR u.whatsapp LIKE :q OR u.email LIKE :q OR u.especialidad LIKE :q)";
+            $params[':q'] = '%' . $busqueda . '%';
+        }
+
+        $sql = "
+            SELECT 
+                u.*,
+                CONCAT(COALESCE(med.nombre, ''), ' ', COALESCE(med.apellido, '')) AS medico_asignado_nombre,
+                (SELECT p.nombre FROM gm_suscripciones s INNER JOIN gm_planes p ON s.plan_id = p.id WHERE s.usuario_id = u.user_id AND s.estatus = 'activa' ORDER BY s.fecha_fin DESC LIMIT 1) AS plan_activo,
+                (SELECT s.fecha_fin FROM gm_suscripciones s WHERE s.usuario_id = u.user_id AND s.estatus = 'activa' ORDER BY s.fecha_fin DESC LIMIT 1) AS plan_vence
+            FROM gm_usuarios_extendidos u
+            LEFT JOIN gm_usuarios_extendidos med ON u.medico_id = med.user_id AND u.medico_id IS NOT NULL
+            WHERE " . implode(' AND ', $where) . "
+            ORDER BY u.id DESC
+            LIMIT 300
+        ";
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        $usuarios = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        echo json_encode([
+            'status'   => 'success',
+            'usuarios' => $usuarios,
+            'total'    => count($usuarios),
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarUsuario(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $id          = (int)($input['id'] ?? 0);
+        $rol         = trim($input['rol_medico'] ?? 'gm_paciente');
+        $tipoId      = trim($input['tipo_identificacion'] ?? ($rol === 'gm_laboratorio' ? 'J' : 'V'));
+        $cedula      = trim($input['cedula'] ?? '');
+        $whatsapp    = preg_replace('/[^0-9]/', '', (string)($input['whatsapp'] ?? ''));
+        $nombre      = trim($input['nombre'] ?? '');
+        $apellido    = trim($input['apellido'] ?? '');
+        $email       = trim($input['email'] ?? '');
+        $especialidad = trim($input['especialidad'] ?? '');
+        $mpps        = trim($input['mpps'] ?? '');
+        $cmm         = trim($input['cmm'] ?? '');
+        $universidad = trim($input['universidad'] ?? '');
+        $pais        = trim($input['pais'] ?? 'Venezuela');
+        $estado      = trim($input['estado'] ?? '');
+        $direccion   = trim($input['direccion_detalle'] ?? '');
+        $sexo        = trim($input['sexo'] ?? 'Femenino');
+        $edad        = (int)($input['edad'] ?? 0);
+        $medicoId    = !empty($input['medico_id']) ? (int)$input['medico_id'] : null;
+        $estatus     = trim($input['estatus'] ?? 'activo');
+
+        if ($nombre === '' || $cedula === '' || $whatsapp === '') {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Nombre, documento de identidad y WhatsApp son obligatorios.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        if ($id > 0) {
+            $stmt = $pdo->prepare("
+                UPDATE gm_usuarios_extendidos SET
+                    tipo_identificacion = :tipo_id,
+                    cedula = :cedula,
+                    whatsapp = :whatsapp,
+                    nombre = :nombre,
+                    apellido = :apellido,
+                    email = :email,
+                    especialidad = :especialidad,
+                    mpps = :mpps,
+                    cmm = :cmm,
+                    universidad = :universidad,
+                    pais = :pais,
+                    estado = :estado,
+                    direccion_detalle = :direccion,
+                    sexo = :sexo,
+                    edad = :edad,
+                    rol_medico = :rol,
+                    medico_id = :medico_id,
+                    estatus = :estatus
+                WHERE id = :id
+            ");
+            $stmt->execute([
+                ':tipo_id'      => $tipoId,
+                ':cedula'       => $cedula,
+                ':whatsapp'     => $whatsapp,
+                ':nombre'       => $nombre,
+                ':apellido'     => $apellido,
+                ':email'        => $email,
+                ':especialidad' => $especialidad !== '' ? $especialidad : null,
+                ':mpps'         => $mpps !== '' ? $mpps : null,
+                ':cmm'          => $cmm !== '' ? $cmm : null,
+                ':universidad'  => $universidad !== '' ? $universidad : null,
+                ':pais'         => $pais,
+                ':estado'       => $estado !== '' ? $estado : null,
+                ':direccion'    => $direccion !== '' ? $direccion : null,
+                ':sexo'         => $sexo,
+                ':edad'         => $edad,
+                ':rol'          => $rol,
+                ':medico_id'    => $medicoId,
+                ':estatus'      => $estatus,
+                ':id'           => $id,
+            ]);
+
+            echo json_encode(['status' => 'success', 'mensaje' => 'Usuario actualizado correctamente.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        // Verificar duplicados antes de crear
+        $chkDup = $pdo->prepare("SELECT id FROM gm_usuarios_extendidos WHERE cedula = :ced OR whatsapp = :wa LIMIT 1");
+        $chkDup->execute([':ced' => $cedula, ':wa' => $whatsapp]);
+        if ($chkDup->fetch()) {
+            http_response_code(409);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Ya existe un usuario registrado con esa cédula/RIF o número de WhatsApp.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $maxUid = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 1000) FROM gm_usuarios_extendidos")->fetchColumn();
+        $nuevoUserId = $maxUid + 1;
+
+        $stmtIns = $pdo->prepare("
+            INSERT INTO gm_usuarios_extendidos (
+                user_id, tipo_identificacion, cedula, whatsapp, nombre, apellido,
+                edad, sexo, pais, estado, direccion_detalle, especialidad,
+                universidad, mpps, cmm, email, rol_medico, medico_id, estatus
+            ) VALUES (
+                :uid, :tipo_id, :cedula, :whatsapp, :nombre, :apellido,
+                :edad, :sexo, :pais, :estado, :direccion, :especialidad,
+                :universidad, :mpps, :cmm, :email, :rol, :medico_id, :estatus
+            )
+        ");
+        $stmtIns->execute([
+            ':uid'          => $nuevoUserId,
+            ':tipo_id'      => $tipoId,
+            ':cedula'       => $cedula,
+            ':whatsapp'     => $whatsapp,
+            ':nombre'       => $nombre,
+            ':apellido'     => $apellido,
+            ':edad'         => $edad,
+            ':sexo'         => $sexo,
+            ':pais'         => $pais,
+            ':estado'       => $estado !== '' ? $estado : null,
+            ':direccion'    => $direccion !== '' ? $direccion : null,
+            ':especialidad' => $especialidad !== '' ? $especialidad : null,
+            ':universidad'  => $universidad !== '' ? $universidad : null,
+            ':mpps'         => $mpps !== '' ? $mpps : null,
+            ':cmm'          => $cmm !== '' ? $cmm : null,
+            ':email'        => $email,
+            ':rol'          => $rol,
+            ':medico_id'    => $medicoId,
+            ':estatus'      => $estatus,
+        ]);
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => 'Registro creado exitosamente.',
+            'user_id' => $nuevoUserId
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function cambiarEstadoUsuario(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $id      = (int)($input['id'] ?? 0);
+        $estatus = trim($input['estatus'] ?? 'activo');
+
+        if ($id <= 0 || !in_array($estatus, ['activo', 'pendiente', 'suspendido', 'inactivo'], true)) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Parámetros inválidos para cambio de estado.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->prepare("UPDATE gm_usuarios_extendidos SET estatus = :est WHERE id = :id");
+        $stmt->execute([':est' => $estatus, ':id' => $id]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => "Estado actualizado a '$estatus'."], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function eliminarUsuario(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+
+        $id = (int)($_GET['id'] ?? 0);
+        if ($id <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'ID de usuario inválido.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->prepare("DELETE FROM gm_usuarios_extendidos WHERE id = :id AND rol_medico <> 'gm_masteradmin'");
+        $stmt->execute([':id' => $id]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => 'Usuario eliminado del sistema.'], JSON_UNESCAPED_UNICODE);
+    }
+
+    // =========================================================================
+    // 3. CONFIGURACIÓN GLOBAL (NOTIFICACIONES WHATSAPP/SMTP + PALETA DE COLORES)
+    // =========================================================================
+    public static function obtenerConfiguracion(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+
+        $stmt = $pdo->query("SELECT clave, valor, descripcion FROM gm_configuracion ORDER BY id ASC");
+        $items = [];
+        $mapa = [];
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $items[] = $row;
+            $mapa[$row['clave']] = $row['valor'];
+        }
+
+        echo json_encode([
+            'status'        => 'success',
+            'configuracion' => $mapa,
+            'detalle'       => $items,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarNotificaciones(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $clavesPermitidas = [
+            'whatsapp_otp_activo',
+            'evolution_url',
+            'evolution_instance',
+            'evolution_apikey',
+            'whatsapp_plantilla_otp',
+            'smtp_activo',
+            'smtp_host',
+            'smtp_port',
+            'smtp_encryption',
+            'smtp_user',
+            'smtp_pass',
+            'smtp_from_email',
+            'smtp_from_name',
+            'email_plantilla_otp',
+        ];
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_configuracion (clave, valor)
+            VALUES (:clave, :valor)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor)
+        ");
+
+        $actualizados = 0;
+        foreach ($clavesPermitidas as $clave) {
+            if (array_key_exists($clave, $input)) {
+                $stmt->execute([
+                    ':clave' => $clave,
+                    ':valor' => (string)$input[$clave],
+                ]);
+                $actualizados++;
+            }
+        }
+
+        echo json_encode([
+            'status'       => 'success',
+            'mensaje'      => "Configuración de notificaciones guardada ($actualizados parámetros).",
+            'actualizados' => $actualizados,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function probarWhatsapp(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $telefono = preg_replace('/[^0-9]/', '', (string)($input['whatsapp'] ?? ''));
+        if ($telefono === '') {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Ingresa un número de WhatsApp destino para la prueba.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->query("SELECT clave, valor FROM gm_configuracion WHERE clave LIKE 'evolution_%' OR clave = 'whatsapp_plantilla_otp'");
+        $cfg = [];
+        while ($r = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $cfg[$r['clave']] = $r['valor'];
+        }
+
+        $baseUrl  = rtrim($input['evolution_url'] ?? $cfg['evolution_url'] ?? '', '/');
+        $instance = rawurlencode(trim($input['evolution_instance'] ?? $cfg['evolution_instance'] ?? ''));
+        $apiKey   = trim($input['evolution_apikey'] ?? $cfg['evolution_apikey'] ?? '');
+        $plantilla = $input['whatsapp_plantilla_otp'] ?? $cfg['whatsapp_plantilla_otp'] ?? 'Su código de acceso es: {codigo}';
+
+        if ($baseUrl === '' || $instance === '' || $apiKey === '') {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Faltan credenciales de Evolution API (URL, Instancia o API Key).'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $mensaje = str_replace('{codigo}', '948210 (PRUEBA MASTER ADMIN)', $plantilla);
+
+        $ch = curl_init("$baseUrl/message/sendText/$instance");
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 15,
+            CURLOPT_HTTPHEADER     => [
+                'Content-Type: application/json',
+                'apikey: ' . $apiKey,
+            ],
+            CURLOPT_POSTFIELDS     => json_encode([
+                'number' => $telefono,
+                'text'   => $mensaje,
+            ]),
+        ]);
+        $resp = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr = curl_error($ch);
+        curl_close($ch);
+
+        if ($curlErr !== '' || $httpCode >= 400 || $httpCode === 0) {
+            http_response_code(502);
+            echo json_encode([
+                'status'  => 'error',
+                'mensaje' => 'Error al conectar con Evolution API (HTTP ' . $httpCode . '): ' . ($curlErr ?: $resp),
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => "Mensaje de prueba enviado por WhatsApp al $telefono.",
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function probarEmail(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $destino = trim($input['email_destino'] ?? '');
+        if ($destino === '' || !filter_var($destino, FILTER_VALIDATE_EMAIL)) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Ingresa un correo electrónico válido para la prueba.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $override = null;
+        if (!empty($input['smtp_host'])) {
+            $override = [
+                'smtp_host'       => $input['smtp_host'] ?? '',
+                'smtp_port'       => $input['smtp_port'] ?? '465',
+                'smtp_encryption' => $input['smtp_encryption'] ?? 'ssl',
+                'smtp_user'       => $input['smtp_user'] ?? '',
+                'smtp_pass'       => $input['smtp_pass'] ?? '',
+                'smtp_from_email' => $input['smtp_from_email'] ?? '',
+                'smtp_from_name'  => $input['smtp_from_name'] ?? 'GinevApp Sistema Médico',
+            ];
+        }
+
+        $html = "
+            <div style='font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px;'>
+                <h2 style='color:#C2186B;margin-top:0;'>Prueba de Configuración SMTP</h2>
+                <p>Este es un correo de verificación enviado desde el panel <strong>Master Admin</strong>.</p>
+                <p style='background:#fdf2f8;padding:12px;border-radius:8px;font-weight:bold;color:#4A0E2E;'>
+                    Código de prueba OTP: 948210
+                </p>
+                <p style='font-size:12px;color:#6b7280;'>Fecha y hora del servidor: " . date('d/m/Y H:i:s') . "</p>
+            </div>
+        ";
+
+        $resultado = MailerService::enviarCorreo($destino, 'Prueba SMTP - Sistema Médico', $html, $override);
+        if (!$resultado['ok']) {
+            http_response_code(502);
+            echo json_encode(['status' => 'error', 'mensaje' => $resultado['error']], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => "Correo de prueba enviado correctamente a $destino.",
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarTema(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $tokens = [
+            'theme_primary',
+            'theme_primary_dark',
+            'theme_secondary',
+            'theme_background',
+            'theme_surface',
+            'theme_text_primary',
+            'theme_text_secondary',
+        ];
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_configuracion (clave, valor)
+            VALUES (:clave, :valor)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor)
+        ");
+
+        foreach ($tokens as $token) {
+            if (!empty($input[$token])) {
+                $hex = strtoupper(trim((string)$input[$token]));
+                if (preg_match('/^#[0-9A-F]{6}$/', $hex)) {
+                    $stmt->execute([':clave' => $token, ':valor' => $hex]);
+                }
+            }
+        }
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => 'Paleta de colores del sistema actualizada correctamente.',
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    // =========================================================================
+    // 4. PLANES Y SUSCRIPCIONES
+    // =========================================================================
+    public static function listarPlanes(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $stmt = $pdo->query("
+            SELECT p.*,
+                (SELECT COUNT(*) FROM gm_suscripciones s WHERE s.plan_id = p.id AND s.estatus = 'activa') AS suscriptores_activos
+            FROM gm_planes p
+            ORDER BY p.precio_usd ASC, p.id ASC
+        ");
+        $planes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($planes as &$p) {
+            $p['caracteristicas'] = json_decode($p['caracteristicas_json'] ?? '[]', true) ?: [];
+        }
+
+        echo json_encode(['status' => 'success', 'planes' => $planes], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarPlan(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $id          = (int)($input['id'] ?? 0);
+        $nombre      = trim($input['nombre'] ?? '');
+        $descripcion = trim($input['descripcion'] ?? '');
+        $rolObjetivo = trim($input['rol_objetivo'] ?? 'gm_medico');
+        $precioUsd   = (float)($input['precio_usd'] ?? 0);
+        $duracion    = max(1, (int)($input['duracion_dias'] ?? 30));
+        $limPac      = max(0, (int)($input['limite_pacientes'] ?? 0));
+        $limCitas    = max(0, (int)($input['limite_citas_mes'] ?? 0));
+        $limAsis     = max(0, (int)($input['limite_asistentes'] ?? 1));
+        $destacado   = !empty($input['destacado']) ? 1 : 0;
+        $estado      = trim($input['estado'] ?? 'activo');
+
+        $caractRaw = $input['caracteristicas'] ?? [];
+        if (is_string($caractRaw)) {
+            $caractArr = array_values(array_filter(array_map('trim', explode("\n", $caractRaw))));
+        } elseif (is_array($caractRaw)) {
+            $caractArr = array_values(array_filter(array_map('trim', $caractRaw)));
+        } else {
+            $caractArr = [];
+        }
+        $caractJson = json_encode($caractArr, JSON_UNESCAPED_UNICODE);
+
+        if ($nombre === '') {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'El nombre del plan es obligatorio.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        if ($id > 0) {
+            $stmt = $pdo->prepare("
+                UPDATE gm_planes SET
+                    nombre = :nom,
+                    descripcion = :desc,
+                    rol_objetivo = :rol,
+                    precio_usd = :precio,
+                    duracion_dias = :dias,
+                    limite_pacientes = :lpac,
+                    limite_citas_mes = :lcitas,
+                    limite_asistentes = :lasis,
+                    caracteristicas_json = :caract,
+                    destacado = :dest,
+                    estado = :est
+                WHERE id = :id
+            ");
+            $stmt->execute([
+                ':nom'    => $nombre,
+                ':desc'   => $descripcion,
+                ':rol'    => $rolObjetivo,
+                ':precio' => $precioUsd,
+                ':dias'   => $duracion,
+                ':lpac'   => $limPac,
+                ':lcitas' => $limCitas,
+                ':lasis'  => $limAsis,
+                ':caract' => $caractJson,
+                ':dest'   => $destacado,
+                ':est'    => $estado,
+                ':id'     => $id,
+            ]);
+            echo json_encode(['status' => 'success', 'mensaje' => 'Plan actualizado correctamente.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_planes (
+                nombre, descripcion, rol_objetivo, precio_usd, duracion_dias,
+                limite_pacientes, limite_citas_mes, limite_asistentes,
+                caracteristicas_json, destacado, estado
+            ) VALUES (
+                :nom, :desc, :rol, :precio, :dias,
+                :lpac, :lcitas, :lasis,
+                :caract, :dest, :est
+            )
+        ");
+        $stmt->execute([
+            ':nom'    => $nombre,
+            ':desc'   => $descripcion,
+            ':rol'    => $rolObjetivo,
+            ':precio' => $precioUsd,
+            ':dias'   => $duracion,
+            ':lpac'   => $limPac,
+            ':lcitas' => $limCitas,
+            ':lasis'  => $limAsis,
+            ':caract' => $caractJson,
+            ':dest'   => $destacado,
+            ':est'    => $estado,
+        ]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => 'Plan creado exitosamente.'], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function eliminarPlan(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+
+        $id = (int)($_GET['id'] ?? 0);
+        if ($id <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'ID de plan inválido.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $chk = $pdo->prepare("SELECT COUNT(*) FROM gm_suscripciones WHERE plan_id = :id AND estatus = 'activa'");
+        $chk->execute([':id' => $id]);
+        if ((int)$chk->fetchColumn() > 0) {
+            http_response_code(409);
+            echo json_encode(['status' => 'error', 'mensaje' => 'No se puede eliminar un plan con suscripciones activas. Desactívalo en su lugar.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->prepare("DELETE FROM gm_planes WHERE id = :id");
+        $stmt->execute([':id' => $id]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => 'Plan eliminado.'], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function listarSuscripciones(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        // Marcar automáticamente como vencidas las suscripciones cuya fecha_fin ya pasó
+        $pdo->exec("UPDATE gm_suscripciones SET estatus = 'vencida' WHERE estatus = 'activa' AND fecha_fin < CURDATE()");
+
+        $stmt = $pdo->query("
+            SELECT 
+                s.*,
+                p.nombre AS plan_nombre,
+                p.duracion_dias,
+                u.nombre AS usuario_nombre,
+                u.apellido AS usuario_apellido,
+                u.cedula AS usuario_cedula,
+                u.whatsapp AS usuario_whatsapp,
+                u.rol_medico AS usuario_rol
+            FROM gm_suscripciones s
+            INNER JOIN gm_planes p ON s.plan_id = p.id
+            LEFT JOIN gm_usuarios_extendidos u ON s.usuario_id = u.user_id
+            ORDER BY s.id DESC
+            LIMIT 250
+        ");
+
+        echo json_encode([
+            'status'        => 'success',
+            'suscripciones' => $stmt->fetchAll(PDO::FETCH_ASSOC),
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function asignarSuscripcion(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $usuarioId  = (int)($input['usuario_id'] ?? 0);
+        $planId     = (int)($input['plan_id'] ?? 0);
+        $fechaIni   = trim($input['fecha_inicio'] ?? date('Y-m-d'));
+        $metodoPago = trim($input['metodo_pago'] ?? 'Transferencia / Zelle');
+        $referencia = trim($input['referencia_pago'] ?? '');
+        $notas      = trim($input['notas'] ?? '');
+
+        if ($usuarioId <= 0 || $planId <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Debes seleccionar un usuario y un plan.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmtPlan = $pdo->prepare("SELECT * FROM gm_planes WHERE id = :id LIMIT 1");
+        $stmtPlan->execute([':id' => $planId]);
+        $plan = $stmtPlan->fetch(PDO::FETCH_ASSOC);
+
+        if (!$plan) {
+            http_response_code(404);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Plan no encontrado.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $dias = max(1, (int)$plan['duracion_dias']);
+        $montoUsd = isset($input['monto_usd']) && $input['monto_usd'] !== ''
+            ? (float)$input['monto_usd']
+            : (float)$plan['precio_usd'];
+        $fechaFin = !empty($input['fecha_fin'])
+            ? trim($input['fecha_fin'])
+            : date('Y-m-d', strtotime($fechaIni . " +{$dias} days"));
+
+        // Marcar suscripciones activas previas de este usuario como renovadas/reemplazadas
+        $pdo->prepare("UPDATE gm_suscripciones SET estatus = 'reemplazada' WHERE usuario_id = :uid AND estatus = 'activa'")
+            ->execute([':uid' => $usuarioId]);
+
+        $stmtIns = $pdo->prepare("
+            INSERT INTO gm_suscripciones (
+                usuario_id, plan_id, fecha_inicio, fecha_fin, monto_usd,
+                metodo_pago, referencia_pago, notas, estatus
+            ) VALUES (
+                :uid, :pid, :fini, :ffin, :monto,
+                :metodo, :ref, :notas, 'activa'
+            )
+        ");
+        $stmtIns->execute([
+            ':uid'    => $usuarioId,
+            ':pid'    => $planId,
+            ':fini'   => $fechaIni,
+            ':ffin'   => $fechaFin,
+            ':monto'  => $montoUsd,
+            ':metodo' => $metodoPago,
+            ':ref'    => $referencia,
+            ':notas'  => $notas,
+        ]);
+
+        // Activar automáticamente la cuenta del usuario si estaba pendiente
+        $pdo->prepare("UPDATE gm_usuarios_extendidos SET estatus = 'activo' WHERE user_id = :uid AND estatus = 'pendiente'")
+            ->execute([':uid' => $usuarioId]);
+
+        echo json_encode([
+            'status'    => 'success',
+            'mensaje'   => 'Suscripción activada hasta el ' . $fechaFin . '.',
+            'fecha_fin' => $fechaFin,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function cambiarEstadoSuscripcion(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $id      = (int)($input['id'] ?? 0);
+        $estatus = trim($input['estatus'] ?? 'activa');
+
+        if ($id <= 0 || !in_array($estatus, ['activa', 'suspendida', 'cancelada', 'vencida'], true)) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Parámetros inválidos.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $pdo->prepare("UPDATE gm_suscripciones SET estatus = :est WHERE id = :id")
+            ->execute([':est' => $estatus, ':id' => $id]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => "Suscripción marcada como '$estatus'."], JSON_UNESCAPED_UNICODE);
+    }
+}
