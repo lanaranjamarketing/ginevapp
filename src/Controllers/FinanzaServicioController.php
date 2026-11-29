@@ -59,7 +59,6 @@ class FinanzaServicioController {
                 }
             }
 
-            // Tabla cabecera limpia (titular_id = Titular del crédito, deudor_id = Deudor)
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar` (
                     `id` mediumint(9) NOT NULL AUTO_INCREMENT,
@@ -87,7 +86,6 @@ class FinanzaServicioController {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             ");
 
-            // Tabla detalle de cuotas individuales por cuenta por cobrar
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar_cuotas` (
                     `id` mediumint(9) NOT NULL AUTO_INCREMENT,
@@ -143,11 +141,11 @@ class FinanzaServicioController {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             ");
         } catch (Exception $e) {
-            // Las tablas y columnas ya existen; evitar bloquear las consultas por permisos DDL
+            // Las tablas y columnas ya existen
         }
     }
 
-    // --- DELEGACIONES A CuentasPorCobrarController (mantiene compatibilidad con rutas existentes) ---
+    // --- DELEGACIONES A CuentasPorCobrarController ---
     public static function listarCuentasPorCobrar() {
         if (!class_exists(CuentasPorCobrarController::class)) {
             http_response_code(500);
@@ -454,6 +452,7 @@ class FinanzaServicioController {
                 return;
             }
 
+            date_default_timezone_set('America/Caracas');
             $pdo = Database::conectar();
             $fecha = !empty($input['fecha']) ? trim($input['fecha']) : date('Y-m-d H:i:s');
 
@@ -478,9 +477,12 @@ class FinanzaServicioController {
 
     /**
      * Calcula los KPIs de ingresos (Hoy, Semana en curso, Mes en curso) directamente en MySQL
-     * para evitar procesar todos los registros en Flutter.
+     * usando la fecha exacta en zona horaria America/Caracas para evitar desfases UTC nocturnos.
      */
     private static function calcularKpisIngresosMedico(PDO $pdo, int $medicoId): array {
+        date_default_timezone_set('America/Caracas');
+        $hoyStr = date('Y-m-d');
+
         $kpis = [
             'ingresos_hoy_usd'    => 0.00,
             'pagos_hoy_count'     => 0,
@@ -492,29 +494,35 @@ class FinanzaServicioController {
             return $kpis;
         }
 
-        // En gm_finanzas los cargos/ingresos generados por consultas/servicios entran en `debe`,
+        // En gm_finanzas los ingresos reales entran en `debe`,
         // y los egresos operativos entran en `haber` con prefijo `[EGRESO]`.
         $exprIngreso = "
             CASE
                 WHEN COALESCE(concepto, '') LIKE '%[EGRESO]%' THEN 0
                 WHEN COALESCE(debe, 0) > 0 THEN COALESCE(debe, 0)
-                WHEN COALESCE(haber, 0) > 0 THEN COALESCE(haber, 0)
                 ELSE 0
             END
         ";
 
         $sqlKpi = "
             SELECT
-                COALESCE(SUM(CASE WHEN DATE(fecha) = CURDATE() THEN ($exprIngreso) ELSE 0 END), 0) AS hoy_usd,
-                COALESCE(SUM(CASE WHEN DATE(fecha) = CURDATE() AND ($exprIngreso) > 0 THEN 1 ELSE 0 END), 0) AS hoy_count,
-                COALESCE(SUM(CASE WHEN YEARWEEK(fecha, 1) = YEARWEEK(CURDATE(), 1) THEN ($exprIngreso) ELSE 0 END), 0) AS semana_usd,
-                COALESCE(SUM(CASE WHEN YEAR(fecha) = YEAR(CURDATE()) AND MONTH(fecha) = MONTH(CURDATE()) THEN ($exprIngreso) ELSE 0 END), 0) AS mes_usd
+                COALESCE(SUM(CASE WHEN DATE(fecha) = :hoy1 THEN ($exprIngreso) ELSE 0 END), 0) AS hoy_usd,
+                COALESCE(SUM(CASE WHEN DATE(fecha) = :hoy2 AND ($exprIngreso) > 0 THEN 1 ELSE 0 END), 0) AS hoy_count,
+                COALESCE(SUM(CASE WHEN YEARWEEK(fecha, 1) = YEARWEEK(:hoy3, 1) THEN ($exprIngreso) ELSE 0 END), 0) AS semana_usd,
+                COALESCE(SUM(CASE WHEN YEAR(fecha) = YEAR(:hoy4) AND MONTH(fecha) = MONTH(:hoy5) THEN ($exprIngreso) ELSE 0 END), 0) AS mes_usd
             FROM gm_finanzas
             WHERE medico_id = :med
         ";
 
         $stmt = $pdo->prepare($sqlKpi);
-        $stmt->execute([':med' => $medicoId]);
+        $stmt->execute([
+            ':hoy1' => $hoyStr,
+            ':hoy2' => $hoyStr,
+            ':hoy3' => $hoyStr,
+            ':hoy4' => $hoyStr,
+            ':hoy5' => $hoyStr,
+            ':med'  => $medicoId,
+        ]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($row) {
@@ -620,6 +628,7 @@ class FinanzaServicioController {
      */
     public static function registrarMovimiento($input = null) {
         try {
+            date_default_timezone_set('America/Caracas');
             if ($input === null) {
                 $input = json_decode(file_get_contents('php://input'), true) ?: [];
             }
@@ -648,12 +657,13 @@ class FinanzaServicioController {
             $sql = "INSERT INTO gm_finanzas 
                     (medico_id, paciente_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv) 
                     VALUES 
-                    (:med, :pac, :hid, CURDATE(), :concepto, :debe, :haber, :saldo, :debe_bs, :haber_bs, :saldo_bs, :tasa)";
+                    (:med, :pac, :hid, :fecha, :concepto, :debe, :haber, :saldo, :debe_bs, :haber_bs, :saldo_bs, :tasa)";
 
             $pdo->prepare($sql)->execute([
                 ':med'      => $medicoId,
                 ':pac'      => $pacienteId,
                 ':hid'      => !empty($input['historia_id']) ? (int)$input['historia_id'] : null,
+                ':fecha'    => date('Y-m-d'),
                 ':concepto' => $concepto,
                 ':debe'     => $debe,
                 ':haber'    => $haber,
@@ -682,6 +692,7 @@ class FinanzaServicioController {
      */
     public static function registrarEgreso($input = null) {
         try {
+            date_default_timezone_set('America/Caracas');
             if ($input === null) {
                 $input = json_decode(file_get_contents('php://input'), true) ?: [];
             }
@@ -711,9 +722,10 @@ class FinanzaServicioController {
 
             $sql = "INSERT INTO gm_finanzas 
                     (medico_id, paciente_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv)
-                    VALUES (:med, 0, NULL, CURDATE(), :con, 0.00, :haber, :saldo, 0.00, :haber_bs, :saldo_bs, :tasa)";
+                    VALUES (:med, 0, NULL, :fecha, :con, 0.00, :haber, :saldo, 0.00, :haber_bs, :saldo_bs, :tasa)";
             $pdo->prepare($sql)->execute([
                 ':med'      => $medicoId,
+                ':fecha'    => date('Y-m-d'),
                 ':con'      => '[EGRESO] ' . mb_substr($concepto, 0, 200),
                 ':haber'    => $haberUsd,
                 ':saldo'    => -$haberUsd,
@@ -817,6 +829,7 @@ class FinanzaServicioController {
      */
     public static function sincronizarTasaBcv() {
         try {
+            date_default_timezone_set('America/Caracas');
             $tasaUsd = 0.0;
 
             $ch = curl_init('https://www.bcv.org.ve/');

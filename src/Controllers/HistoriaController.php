@@ -157,11 +157,68 @@ class HistoriaController {
     }
 
     /**
+     * Verifica si una cita ya está financiada o ya tiene un registro de pago en gm_finanzas,
+     * para evitar duplicar el cobro al cerrar la historia médica.
+     */
+    private static function citaYaTieneFinanciamientoOCobro(PDO $pdo, int $citaId): bool {
+        if ($citaId <= 0) {
+            return false;
+        }
+
+        // 1. Verificar columnas de financiamiento en gm_citas
+        try {
+            $stmtCita = $pdo->prepare("SELECT * FROM gm_citas WHERE id = :cid LIMIT 1");
+            $stmtCita->execute([':cid' => $citaId]);
+            $cita = $stmtCita->fetch(PDO::FETCH_ASSOC);
+            if ($cita) {
+                $esFin = !empty($cita['es_financiado']) && (int)$cita['es_financiado'] === 1;
+                $montoFin = (float)($cita['monto_financiado_usd'] ?? 0);
+                $cuotasSem = (int)($cita['cuotas_semanales'] ?? 0);
+                if ($esFin || $montoFin > 0 || $cuotasSem > 1) {
+                    return true;
+                }
+            }
+        } catch (Exception $e) {}
+
+        // 2. Verificar si existe una Cuenta por Cobrar vinculada a esta cita
+        try {
+            $stmtCxc = $pdo->prepare("SELECT COUNT(*) FROM gm_cuentas_por_cobrar WHERE cita_id = :cid");
+            $stmtCxc->execute([':cid' => $citaId]);
+            if ((int)$stmtCxc->fetchColumn() > 0) {
+                return true;
+            }
+        } catch (Exception $e) {}
+
+        // 3. Verificar si ya existe un asiento en gm_finanzas vinculado a esta cita (ej. pago de contado adelantado o 1ra cuota)
+        try {
+            $colsFin = $pdo->query("SHOW COLUMNS FROM gm_finanzas")->fetchAll(PDO::FETCH_COLUMN);
+            if (in_array('cita_id', $colsFin, true)) {
+                $stmtFin = $pdo->prepare("SELECT COUNT(*) FROM gm_finanzas WHERE cita_id = :cid AND COALESCE(debe, 0) > 0");
+                $stmtFin->execute([':cid' => $citaId]);
+                if ((int)$stmtFin->fetchColumn() > 0) {
+                    return true;
+                }
+            } else {
+                $stmtFinDesc = $pdo->prepare("SELECT COUNT(*) FROM gm_finanzas WHERE concepto LIKE :pat AND COALESCE(debe, 0) > 0");
+                $stmtFinDesc->execute([':pat' => '%Cita #' . $citaId . '%']);
+                if ((int)$stmtFinDesc->fetchColumn() > 0) {
+                    return true;
+                }
+            }
+        } catch (Exception $e) {}
+
+        return false;
+    }
+
+    /**
      * POST /api/historias
      */
     public static function crear($input) {
         $pdo = null;
         try {
+            date_default_timezone_set('America/Caracas');
+            $hoyCaracas = date('Y-m-d');
+
             $pacienteId = (int)($input['paciente_id'] ?? 0);
             $medicoId   = (int)($input['medico_id'] ?? 0);
             $citaId     = !empty($input['cita_id']) ? (int)$input['cita_id'] : null;
@@ -189,12 +246,12 @@ class HistoriaController {
             if (!$citaId) {
                 $stmtCitaHoy = $pdo->prepare("
                     SELECT id FROM gm_citas 
-                    WHERE medico_id = :med AND paciente_id = :pac AND fecha_cita = CURDATE() 
+                    WHERE medico_id = :med AND paciente_id = :pac AND fecha_cita = :hoy 
                       AND LOWER(COALESCE(estado_cita, '')) NOT IN ('cancelada', 'cancelled', 'completada', 'completado') 
                     ORDER BY CASE WHEN LOWER(estado_cita) = 'en_consulta' THEN 0 ELSE 1 END ASC, hora_cita ASC 
                     LIMIT 1
                 ");
-                $stmtCitaHoy->execute([':med' => $medicoId, ':pac' => $pacienteId]);
+                $stmtCitaHoy->execute([':med' => $medicoId, ':pac' => $pacienteId, ':hoy' => $hoyCaracas]);
                 $foundCitaId = (int)$stmtCitaHoy->fetchColumn();
                 if ($foundCitaId > 0) {
                     $citaId = $foundCitaId;
@@ -335,9 +392,11 @@ class HistoriaController {
                 }
             }
 
-            // 4. Registrar Honorarios en gm_finanzas con conversión Tasa BCV
+            // 4. Registrar Honorarios en gm_finanzas SOLO si la cita NO es financiada y NO tiene cobro previo
             $montoConsulta = isset($input['monto_consulta']) ? (float)$input['monto_consulta'] : 0.00;
-            if ($montoConsulta > 0) {
+            $omitirAsientoFinanzas = ($citaId && self::citaYaTieneFinanciamientoOCobro($pdo, (int)$citaId));
+
+            if ($montoConsulta > 0 && !$omitirAsientoFinanzas) {
                 $pacStmt = $pdo->prepare("SELECT nombre, apellido FROM gm_usuarios_extendidos WHERE user_id = :uid LIMIT 1");
                 $pacStmt->execute([':uid' => $pacienteId]);
                 $pacInfo = $pacStmt->fetch(PDO::FETCH_ASSOC);
@@ -351,11 +410,12 @@ class HistoriaController {
 
                 $sqlFin = "INSERT INTO gm_finanzas 
                     (medico_id, paciente_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv) 
-                    VALUES (:med, :pac, :hid, CURDATE(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)";
+                    VALUES (:med, :pac, :hid, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)";
                 $pdo->prepare($sqlFin)->execute([
                     ':med'      => $medicoId,
                     ':pac'      => $pacienteId,
                     ':hid'      => $historiaId,
+                    ':fecha'    => $hoyCaracas,
                     ':concepto' => 'Honorarios Médicos Consulta de ' . $nombrePac,
                     ':debe'     => $montoConsulta,
                     ':saldo'    => $montoConsulta,
@@ -380,7 +440,6 @@ class HistoriaController {
             }
 
             if ($tid > 0) {
-                // Si se inició el cronómetro al abrir la consulta, cerrarlo y calcular segundos transcurridos
                 $pdo->prepare("
                     UPDATE gm_tiempo_atencion 
                     SET fin = NOW(),
@@ -389,7 +448,6 @@ class HistoriaController {
                     WHERE id = :id
                 ")->execute([':id' => $tid]);
             } else {
-                // Respaldo: si no se había llamado a iniciar-atencion antes, crear el registro completado
                 $duracionSeg = isset($input['tiempo_segundos']) && (int)$input['tiempo_segundos'] > 0
                     ? (int)$input['tiempo_segundos']
                     : 60;
@@ -397,11 +455,12 @@ class HistoriaController {
 
                 $pdo->prepare("
                     INSERT INTO gm_tiempo_atencion (cita_id, medico_id, paciente_id, dia, tiempo, estado, inicio, fin)
-                    VALUES (:cid, :med, :pac, CURDATE(), :tiempo, 'completado', :inicio, NOW())
+                    VALUES (:cid, :med, :pac, :dia, :tiempo, 'completado', :inicio, NOW())
                 ")->execute([
                     ':cid'    => $cidTiempo,
                     ':med'    => $medicoId,
                     ':pac'    => $pacienteId,
+                    ':dia'    => $hoyCaracas,
                     ':tiempo' => $duracionSeg,
                     ':inicio' => $inicioCalc
                 ]);
