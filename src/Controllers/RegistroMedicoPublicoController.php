@@ -66,12 +66,16 @@ class RegistroMedicoPublicoController {
         return $cod . $num;
     }
 
-    private static function curlPeticion(string $url, string $cookieFile, string $method = 'GET', array $postFields = [], array $extraHeaders = []): array {
-        $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
-        $headers = array_merge([
-            'Accept: text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8',
+    private static function curlXajaxSacs(string $url, string $cookieFile, string $method = 'GET', string $rawPostBody = ''): array {
+        $headers = [
+            'Accept: */*',
             'Accept-Language: es-VE,es;q=0.9',
-        ], $extraHeaders);
+            'Origin: https://sistemas.sacs.gob.ve',
+            'Referer: https://sistemas.sacs.gob.ve/consultas/prfsnal_salud',
+        ];
+        if (strtoupper($method) === 'POST') {
+            $headers[] = 'Content-Type: application/x-www-form-urlencoded';
+        }
 
         $ch = curl_init($url);
         $opts = [
@@ -80,17 +84,17 @@ class RegistroMedicoPublicoController {
             CURLOPT_MAXREDIRS      => 5,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_TIMEOUT        => 22,
+            CURLOPT_TIMEOUT        => 20,
             CURLOPT_CONNECTTIMEOUT => 12,
             CURLOPT_COOKIEJAR      => $cookieFile,
             CURLOPT_COOKIEFILE     => $cookieFile,
-            CURLOPT_USERAGENT      => $ua,
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36',
             CURLOPT_HTTPHEADER     => $headers,
         ];
 
         if (strtoupper($method) === 'POST') {
             $opts[CURLOPT_POST] = true;
-            $opts[CURLOPT_POSTFIELDS] = http_build_query($postFields);
+            $opts[CURLOPT_POSTFIELDS] = $rawPostBody;
         }
 
         curl_setopt_array($ch, $opts);
@@ -106,266 +110,193 @@ class RegistroMedicoPublicoController {
         ];
     }
 
-    private static function parsearRespuestaSacs(string $respuesta, string $tipoUpper, string $cedulaNumerica): ?array {
-        $trimResp = trim($respuesta);
-        if ($trimResp === '') {
+    /**
+     * Extrae los payloads JSON embebidos en las respuestas XML xajax del SACS:
+     * - userTable({"cedula":"13720831","nombre1":"ANA","apellido1":"FRESCA",...})
+     * - tableProfesion([{"licencia":"MPPS-72170","profesion":"MÉDICO(A) CIRUJANO(A)","cedula":"13720831",...}])
+     */
+    private static function parsearXmlXajaxSacs(string $xmlRespuesta, string $cedulaNumerica): ?array {
+        if ($xmlRespuesta === '') {
             return null;
         }
 
-        // 1. Respuesta JSON o Livewire
-        $jsonResp = json_decode($trimResp, true);
-        if (is_array($jsonResp)) {
-            $htmlEmbebido = $jsonResp['effects']['html'] ?? $jsonResp['html'] ?? null;
-            if (is_string($htmlEmbebido) && $htmlEmbebido !== '') {
-                $respuesta = $htmlEmbebido;
-            } else {
-                $lista = isset($jsonResp['data']) && is_array($jsonResp['data'])
-                    ? (isset($jsonResp['data'][0]) ? $jsonResp['data'] : [$jsonResp['data']])
-                    : (isset($jsonResp[0]) && is_array($jsonResp[0]) ? $jsonResp : [$jsonResp]);
+        $decodificado = html_entity_decode($xmlRespuesta, ENT_QUOTES | ENT_XML1, 'UTF-8');
+        $decodificado = str_replace(['<![CDATA[', ']]>'], '', $decodificado);
 
-                foreach ($lista as $reg) {
-                    if (!is_array($reg)) continue;
-                    $nombreComp   = trim((string)($reg['nombre_completo'] ?? $reg['nombres'] ?? $reg['nombre'] ?? ''));
-                    $apellidoComp = trim((string)($reg['apellidos'] ?? $reg['apellido'] ?? ''));
-                    $mpps         = trim((string)($reg['matricula'] ?? $reg['mpps'] ?? $reg['registro'] ?? $reg['nro_matricula'] ?? ''));
-                    $profesion    = trim((string)($reg['profesion'] ?? $reg['especialidad'] ?? $reg['titulo'] ?? 'Médico Cirujano'));
+        $userData = null;
+        $profData = null;
 
-                    if ($nombreComp !== '' || $mpps !== '') {
-                        if ($apellidoComp === '' && strpos($nombreComp, ' ') !== false) {
-                            $partes = preg_split('/\s+/', $nombreComp);
-                            $nombreComp   = $partes[0] ?? '';
-                            $apellidoComp = implode(' ', array_slice($partes, 1));
-                        }
-                        return [
-                            'nombre_completo' => trim($nombreComp . ' ' . $apellidoComp),
-                            'nombre'          => ucwords(mb_strtolower($nombreComp, 'UTF-8')),
-                            'apellido'        => ucwords(mb_strtolower($apellidoComp, 'UTF-8')),
-                            'profesion'       => ucwords(mb_strtolower($profesion, 'UTF-8')),
-                            'mpps'            => preg_replace('/[^0-9A-Za-z\-]/', '', $mpps),
-                        ];
+        // 1. Buscar llamadas xajax_userTable({...}) o userTable({...})
+        if (preg_match('/userTable\s*\(\s*(\{.*?\})\s*\)/is', $decodificado, $mUser)) {
+            $jsonUser = json_decode($mUser[1], true);
+            if (is_array($jsonUser)) {
+                $userData = $jsonUser;
+            }
+        }
+
+        // 2. Buscar llamadas xajax_tableProfesion([{...}]) o tableProfesion([{...}])
+        if (preg_match('/tableProfesion\s*\(\s*(\[\s*\{.*?\}\s*\])\s*\)/is', $decodificado, $mProf)) {
+            $jsonProf = json_decode($mProf[1], true);
+            if (is_array($jsonProf) && !empty($jsonProf[0]) && is_array($jsonProf[0])) {
+                $profData = $jsonProf[0];
+            }
+        }
+
+        // 3. Respaldo: buscar cualquier JSON dentro del XML que contenga "cedula":"13720831"
+        if ($userData === null && $profData === null) {
+            if (preg_match_all('/(\{[^{}]*"cedula"\s*:\s*"' . preg_quote($cedulaNumerica, '/') . '"[^{}]*\})/is', $decodificado, $mObjs)) {
+                foreach ($mObjs[1] as $rawObj) {
+                    $obj = json_decode($rawObj, true);
+                    if (!is_array($obj)) continue;
+                    if (isset($obj['licencia']) || isset($obj['profesion'])) {
+                        $profData = $obj;
+                    }
+                    if (isset($obj['nombre1']) || isset($obj['nombre']) || isset($obj['apellido1'])) {
+                        $userData = $obj;
                     }
                 }
             }
         }
 
-        // 2. Tabla HTML <tr>...</tr> que contenga la cédula (con o sin guion)
-        if (preg_match_all('/<tr[^>]*>(.*?)<\/tr>/is', $respuesta, $filas)) {
-            foreach ($filas[1] as $filaHtml) {
-                $filaLimpia = str_replace(['-', '.'], '', $filaHtml);
-                if (stripos($filaLimpia, $cedulaNumerica) !== false && stripos($filaHtml, '<td') !== false) {
-                    preg_match_all('/<td[^>]*>(.*?)<\/td>/is', $filaHtml, $celdas);
-                    $cols = array_values(array_filter(array_map(static function ($c) {
-                        return trim(preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($c), ENT_QUOTES, 'UTF-8')));
-                    }, $celdas[1] ?? []), static fn($v) => $v !== ''));
-
-                    $nombreCompleto = '';
-                    $profesion = 'Médico Cirujano';
-                    $mpps = '';
-
-                    foreach ($cols as $colVal) {
-                        $soloDig = preg_replace('/\D+/', '', $colVal);
-                        if ($soloDig === $cedulaNumerica) continue;
-
-                        if ($mpps === '' && preg_match('/^\d{4,8}$/', $soloDig) && strlen($colVal) <= 12) {
-                            $mpps = $soloDig;
-                        } elseif (preg_match('/(MEDIC|CIRUJAN|GINEC|PEDIATR|ODONT|ENFERM|BIOANAL|FARMAC|PSICOLOG|FISIOTER|NUTRIC)/i', $colVal)) {
-                            $profesion = $colVal;
-                        } elseif (mb_strlen($colVal) >= 5 && !preg_match('/\d/', $colVal) && $nombreCompleto === '') {
-                            $nombreCompleto = $colVal;
-                        }
-                    }
-
-                    if ($nombreCompleto !== '' || $mpps !== '') {
-                        $partes = preg_split('/\s+/', trim($nombreCompleto));
-                        return [
-                            'nombre_completo' => $nombreCompleto,
-                            'nombre'          => ucwords(mb_strtolower($partes[0] ?? '', 'UTF-8')),
-                            'apellido'        => ucwords(mb_strtolower(implode(' ', array_slice($partes, 1)), 'UTF-8')),
-                            'profesion'       => ucwords(mb_strtolower($profesion, 'UTF-8')),
-                            'mpps'            => $mpps,
-                        ];
-                    }
-                }
-            }
+        if ($userData === null && $profData === null) {
+            return null;
         }
 
-        // 3. Texto plano / tarjetas HTML
-        $textoPlano = preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($respuesta), ENT_QUOTES, 'UTF-8'));
-        if (strpos(str_replace(['-', '.'], '', $textoPlano), $cedulaNumerica) !== false) {
-            $nombreMatch = '';
-            $profMatch   = '';
-            $mppsMatch   = '';
+        $nombre1   = trim((string)($userData['nombre1'] ?? $userData['primer_nombre'] ?? $userData['nombre'] ?? ''));
+        $nombre2   = trim((string)($userData['nombre2'] ?? $userData['segundo_nombre'] ?? ''));
+        $apellido1 = trim((string)($userData['apellido1'] ?? $userData['primer_apellido'] ?? $userData['apellido'] ?? ''));
+        $apellido2 = trim((string)($userData['apellido2'] ?? $userData['segundo_apellido'] ?? ''));
 
-            if (preg_match('/(?:Nombre(?:s)?(?:\s+y\s+Apellido(?:s)?)?|Profesional)\s*[:\-]\s*([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{5,70})/u', $textoPlano, $mNom)) {
-                $nombreMatch = trim($mNom[1]);
-            }
-            if (preg_match('/(?:Profesi[oó]n|T[ií]tulo|Especialidad)\s*[:\-]\s*([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{4,70})/u', $textoPlano, $mProf)) {
-                $profMatch = trim($mProf[1]);
-            }
-            if (preg_match('/(?:Matr[ií]cula|MPPS|Registro|Nro\.?\s*Registro)\s*[:\-]\s*([0-9]{3,10})/iu', $textoPlano, $mMpps)) {
-                $mppsMatch = trim($mMpps[1]);
-            }
+        $nombres   = trim($nombre1 . ' ' . $nombre2);
+        $apellidos = trim($apellido1 . ' ' . $apellido2);
 
-            if ($nombreMatch !== '' || $mppsMatch !== '') {
-                $partes = preg_split('/\s+/', $nombreMatch);
-                return [
-                    'nombre_completo' => $nombreMatch,
-                    'nombre'          => ucwords(mb_strtolower($partes[0] ?? '', 'UTF-8')),
-                    'apellido'        => ucwords(mb_strtolower(implode(' ', array_slice($partes, 1)), 'UTF-8')),
-                    'profesion'       => $profMatch !== '' ? ucwords(mb_strtolower($profMatch, 'UTF-8')) : 'Médico Cirujano',
-                    'mpps'            => $mppsMatch,
-                ];
-            }
+        $licenciaRaw = trim((string)($profData['licencia'] ?? $profData['matricula'] ?? $profData['mpps'] ?? ''));
+        $mppsLimpio  = preg_replace('/^MPPS\-?/i', '', $licenciaRaw);
+        $profesion   = html_entity_decode(trim((string)($profData['profesion'] ?? 'Médico(a) Cirujano(a)')), ENT_QUOTES, 'UTF-8');
+
+        if ($nombres === '' && $mppsLimpio === '') {
+            return null;
         }
 
-        return null;
+        return [
+            'nombre_completo' => trim($nombres . ' ' . $apellidos),
+            'nombre'          => ucwords(mb_strtolower($nombres, 'UTF-8')),
+            'apellido'        => ucwords(mb_strtolower($apellidos, 'UTF-8')),
+            'profesion'       => ucwords(mb_strtolower($profesion, 'UTF-8')),
+            'mpps'            => $mppsLimpio,
+            'licencia_sacs'   => $licenciaRaw,
+        ];
     }
 
+    /**
+     * Consulta real y estricta contra el motor xajax de sistemas.sacs.gob.ve/consultas/prfsnal_salud
+     */
     private static function consultarPortalSacs(string $tipoCedula, string $cedulaNumerica): array {
         $urlBase = 'https://sistemas.sacs.gob.ve/consultas/prfsnal_salud';
-        $cookieFile = sys_get_temp_dir() . '/sacs_cookie_' . md5($cedulaNumerica . microtime(true)) . '.txt';
+        $cookieFile = sys_get_temp_dir() . '/sacs_xajax_' . md5($cedulaNumerica . microtime(true)) . '.txt';
         $tipoUpper = strtoupper($tipoCedula) === 'E' ? 'E' : 'V';
         $cedulaConGuion = $tipoUpper . '-' . $cedulaNumerica;
 
-        $init = self::curlPeticion($urlBase, $cookieFile, 'GET');
+        // 1. GET inicial para abrir sesión PHP en sistemas.sacs.gob.ve y detectar funciones xajax registradas en el HTML
+        $init = self::curlXajaxSacs($urlBase, $cookieFile, 'GET');
         if ($init['body'] === '' || $init['code'] >= 500 || $init['code'] === 0) {
             @unlink($cookieFile);
             return [
                 'conectado'  => false,
                 'encontrado' => false,
-                'mensaje'    => 'El portal oficial del SACS no responde en este momento.'
+                'mensaje'    => 'El servidor oficial del SACS no responde en este momento (' . ($init['err'] ?: "HTTP {$init['code']}") . '). Intente nuevamente en unos minutos.'
             ];
         }
 
         $htmlInicial = $init['body'];
 
-        // Extraer action real del formulario
-        $actionUrl = $urlBase;
-        if (preg_match('/<form[^>]*action=["\']([^"\']+)["\']/i', $htmlInicial, $actM)) {
-            $actRaw = html_entity_decode($actM[1], ENT_QUOTES, 'UTF-8');
-            if (strpos($actRaw, 'http') === 0) {
-                $actionUrl = $actRaw;
-            } elseif (strpos($actRaw, '/') === 0) {
-                $actionUrl = 'https://sistemas.sacs.gob.ve' . $actRaw;
-            } elseif ($actRaw !== '' && $actRaw !== '#') {
-                $actionUrl = rtrim($urlBase, '/') . '/' . ltrim($actRaw, '/');
+        // Detectar nombres de funciones xajax declaradas en el JS de la página (xajax_xxxxx)
+        $funcionesXajax = [];
+        if (preg_match_all('/xajax_([a-zA-Z0-9_]+)/', $htmlInicial, $mFuncs)) {
+            $funcionesXajax = array_values(array_unique($mFuncs[1]));
+        }
+
+        // Filtrar funciones candidatas de búsqueda (excluyendo userTable y tableProfesion que son de renderizado)
+        $candidatas = array_values(array_filter($funcionesXajax, static function ($fn) {
+            return !in_array($fn, ['userTable', 'tableProfesion'], true);
+        }));
+
+        // Añadir nombres estándar usados en el portal SACS por si están en un .js externo
+        foreach (['buscarProfesional', 'consultarProfesional', 'buscar', 'consultar', 'getProfesional', 'searchProfesional', 'tipoBusqueda'] as $fnStd) {
+            if (!in_array($fnStd, $candidatas, true)) {
+                $candidatas[] = $fnStd;
             }
         }
 
-        // Extraer inputs hidden y meta csrf-token
-        $baseFields = [];
-        if (preg_match_all('/<input[^>]+>/i', $htmlInicial, $allInputs)) {
-            foreach ($allInputs[0] as $inp) {
-                if (preg_match('/name=["\']([^"\']+)["\']/i', $inp, $nmM)) {
-                    $name = $nmM[1];
-                    $val = '';
-                    if (preg_match('/value=["\']([^"\']*)["\']/i', $inp, $vlM)) {
-                        $val = html_entity_decode($vlM[1], ENT_QUOTES, 'UTF-8');
+        $xajaxr = (string)round(microtime(true) * 1000);
+
+        // Si existe función de selección de tipo de búsqueda (1 = Cédula de identidad), la ejecutamos primero en la misma sesión
+        foreach ($candidatas as $fnInit) {
+            if (preg_match('/(tipo|select|opcion|busq)/i', $fnInit)) {
+                $bodyTipo = 'xajax=' . rawurlencode($fnInit)
+                    . '&xajaxr=' . $xajaxr
+                    . '&xajaxargs[]=' . rawurlencode('1');
+                self::curlXajaxSacs($urlBase, $cookieFile, 'POST', $bodyTipo);
+                break;
+            }
+        }
+
+        // Probar las funciones de consulta xajax con los argumentos que acepta el SACS
+        foreach ($candidatas as $fnConsulta) {
+            if (in_array($fnConsulta, ['userTable', 'tableProfesion'], true)) {
+                continue;
+            }
+
+            $payloadsArgs = [
+                // Formato 1: xajaxargs[]=1 (tipo cédula) & xajaxargs[]=V-13720831
+                'xajax=' . rawurlencode($fnConsulta)
+                    . '&xajaxr=' . $xajaxr
+                    . '&xajaxargs[]=' . rawurlencode('1')
+                    . '&xajaxargs[]=' . rawurlencode($cedulaConGuion),
+
+                // Formato 2: xajaxargs[]=V-13720831
+                'xajax=' . rawurlencode($fnConsulta)
+                    . '&xajaxr=' . $xajaxr
+                    . '&xajaxargs[]=' . rawurlencode($cedulaConGuion),
+
+                // Formato 3: xajaxargs[]=V & xajaxargs[]=13720831
+                'xajax=' . rawurlencode($fnConsulta)
+                    . '&xajaxr=' . $xajaxr
+                    . '&xajaxargs[]=' . rawurlencode($tipoUpper)
+                    . '&xajaxargs[]=' . rawurlencode($cedulaNumerica),
+
+                // Formato 4: xajaxargs[]={"tipo":"1","nacionalidad":"V","cedula":"V-13720831"}
+                'xajax=' . rawurlencode($fnConsulta)
+                    . '&xajaxr=' . $xajaxr
+                    . '&xajaxargs[]=' . rawurlencode(json_encode([
+                        'tipo'         => '1',
+                        'nacionalidad' => $tipoUpper,
+                        'numero'       => $cedulaConGuion,
+                        'cedula'       => $cedulaConGuion,
+                    ])),
+            ];
+
+            foreach ($payloadsArgs as $rawBody) {
+                $resp = self::curlXajaxSacs($urlBase, $cookieFile, 'POST', $rawBody);
+                if ($resp['code'] === 200 && $resp['body'] !== '') {
+                    $parsed = self::parsearXmlXajaxSacs($resp['body'], $cedulaNumerica);
+                    if ($parsed !== null) {
+                        @unlink($cookieFile);
+                        return array_merge([
+                            'conectado'  => true,
+                            'encontrado' => true,
+                        ], $parsed);
                     }
-                    if (stripos($inp, 'hidden') !== false) {
-                        $baseFields[$name] = $val;
-                    }
-                }
-            }
-        }
-        if (preg_match('/<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']/i', $htmlInicial, $csrfMeta)) {
-            $baseFields['_token'] = $csrfMeta[1];
-        }
-
-        // Extraer <option value="..."> del select TIPO DE BÚSQUEDA (Cédula vs Matrícula)
-        $opcionCedulaVal = '1';
-        if (preg_match_all('/<option[^>]*value=["\']([^"\']+)["\'][^>]*>(.*?)<\/option>/is', $htmlInicial, $optsM, PREG_SET_ORDER)) {
-            foreach ($optsM as $op) {
-                if (stripos($op[2], 'CEDULA') !== false || stripos($op[2], 'CÉDULA') !== false) {
-                    $opcionCedulaVal = trim($op[1]);
-                    break;
-                }
-            }
-        }
-
-        // Detectar nombres reales de <select> e <input> visibles
-        $selectNames = [];
-        if (preg_match_all('/<select[^>]+name=["\']([^"\']+)["\']/i', $htmlInicial, $selM)) {
-            $selectNames = $selM[1];
-        }
-        $inputNames = [];
-        if (preg_match_all('/<input[^>]+name=["\']([^"\']+)["\']/i', $htmlInicial, $inpM)) {
-            $inputNames = $inpM[1];
-        }
-
-        // Construir payload coincidiendo con TIPO DE BÚSQUEDA + NACIONALIDAD + NÚMERO ("V-13720831")
-        $camposFormulario = $baseFields;
-        foreach ($selectNames as $sn) {
-            if (preg_match('/(busq|tipo|opcion|criterio)/i', $sn)) {
-                $camposFormulario[$sn] = $opcionCedulaVal;
-            } elseif (preg_match('/(nac|letra|pref)/i', $sn)) {
-                $camposFormulario[$sn] = $tipoUpper;
-            }
-        }
-        foreach ($inputNames as $in) {
-            if (preg_match('/(num|ced|doc|ci|ident|valor|dato)/i', $in)) {
-                $camposFormulario[$in] = $cedulaConGuion;
-            }
-        }
-
-        $variantes = [
-            // 1. Con formato exacto de máscara del portal: V-13720831 y tipo_busqueda
-            array_merge($camposFormulario, [
-                'tipo_busqueda' => $opcionCedulaVal,
-                'nacionalidad'  => $tipoUpper,
-                'numero'        => $cedulaConGuion,
-                'cedula'        => $cedulaConGuion,
-            ]),
-            // 2. Sin guion pero con tipo_busqueda seleccionado
-            array_merge($camposFormulario, [
-                'tipo_busqueda' => $opcionCedulaVal,
-                'nacionalidad'  => $tipoUpper,
-                'numero'        => $cedulaNumerica,
-                'cedula'        => $cedulaNumerica,
-            ]),
-        ];
-
-        $headersAjax = [
-            'Origin: https://sistemas.sacs.gob.ve',
-            'Referer: ' . $urlBase,
-            'X-Requested-With: XMLHttpRequest',
-        ];
-        if (!empty($baseFields['_token'])) {
-            $headersAjax[] = 'X-CSRF-TOKEN: ' . $baseFields['_token'];
-        }
-
-        $respuestaContieneNoEncontrado = false;
-        foreach ($variantes as $fields) {
-            $resp = self::curlPeticion($actionUrl, $cookieFile, 'POST', $fields, $headersAjax);
-            if ($resp['code'] >= 200 && $resp['code'] < 400 && $resp['body'] !== '') {
-                if (preg_match('/(no\s+se\s+encontr|sin\s+resultados|no\s+registrado|no\s+existe)/i', strip_tags($resp['body']))) {
-                    $respuestaContieneNoEncontrado = true;
-                }
-                $parsed = self::parsearRespuestaSacs($resp['body'], $tipoUpper, $cedulaNumerica);
-                if ($parsed !== null) {
-                    @unlink($cookieFile);
-                    return array_merge([
-                        'conectado'  => true,
-                        'encontrado' => true,
-                    ], $parsed);
                 }
             }
         }
 
         @unlink($cookieFile);
 
-        if ($respuestaContieneNoEncontrado) {
-            return [
-                'conectado'  => true,
-                'encontrado' => false,
-                'mensaje'    => 'No se encontraron registros activos en el SACS para la cédula ' . $cedulaConGuion . '.'
-            ];
-        }
-
         return [
-            'conectado'  => false,
+            'conectado'  => true,
             'encontrado' => false,
-            'mensaje'    => 'No se pudo autocompletar desde el portal SACS en este momento.'
+            'mensaje'    => 'La cédula ' . $cedulaConGuion . ' no se encuentra registrada como profesional de la salud activo en el SACS.'
         ];
     }
 
@@ -422,20 +353,11 @@ class RegistroMedicoPublicoController {
                 $resSacs = self::consultarPortalSacs($tipoId, $cedulaNumerica);
 
                 if (!$resSacs['conectado']) {
+                    http_response_code(503);
                     echo json_encode([
-                        "status"          => "warning",
+                        "status"          => "error",
                         "sacs_verificado" => false,
-                        "contingencia"    => true,
-                        "mensaje"         => ($resSacs['mensaje'] ?? 'Portal SACS temporalmente inaccesible.') . ' Puede continuar completando sus datos y matrícula MPPS.',
-                        "data"            => [
-                            "pais"                => "Venezuela",
-                            "tipo_identificacion" => $tipoId,
-                            "cedula"              => $cedulaNumerica,
-                            "nombre"              => "",
-                            "apellido"            => "",
-                            "profesion"           => "",
-                            "mpps"                => ""
-                        ]
+                        "mensaje"         => $resSacs['mensaje'] ?? 'No se pudo conectar con el portal oficial del SACS.'
                     ], JSON_UNESCAPED_UNICODE);
                     return;
                 }
@@ -461,7 +383,7 @@ class RegistroMedicoPublicoController {
                         "nombre_completo"     => $resSacs['nombre_completo'] ?? '',
                         "nombre"              => $resSacs['nombre'] ?? '',
                         "apellido"            => $resSacs['apellido'] ?? '',
-                        "profesion"           => $resSacs['profesion'] ?? 'Médico Cirujano',
+                        "profesion"           => $resSacs['profesion'] ?? 'Médico(a) Cirujano(a)',
                         "mpps"                => $resSacs['mpps'] ?? ''
                     ]
                 ], JSON_UNESCAPED_UNICODE);
@@ -639,6 +561,15 @@ class RegistroMedicoPublicoController {
                 echo json_encode([
                     "status"  => "error",
                     "mensaje" => "Complete todos los campos obligatorios (Cédula, Nombre, Apellido, Especialidad, MPPS, WhatsApp y Código OTP)."
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            if (mb_strtolower($pais, 'UTF-8') === 'venezuela' && $sacsVerif !== 1) {
+                http_response_code(403);
+                echo json_encode([
+                    "status"  => "error",
+                    "mensaje" => "Debe validar su cédula de identidad en el portal oficial del SACS antes de completar el registro."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
