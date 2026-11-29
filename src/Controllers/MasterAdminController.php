@@ -291,7 +291,6 @@ class MasterAdminController
             return;
         }
 
-        // Verificar duplicados antes de crear
         $chkDup = $pdo->prepare("SELECT id FROM gm_usuarios_extendidos WHERE cedula = :ced OR whatsapp = :wa LIMIT 1");
         $chkDup->execute([':ced' => $cedula, ':wa' => $whatsapp]);
         if ($chkDup->fetch()) {
@@ -383,7 +382,7 @@ class MasterAdminController
     }
 
     // =========================================================================
-    // 3. CONFIGURACIÓN GLOBAL (NOTIFICACIONES WHATSAPP/SMTP + PALETA DE COLORES)
+    // 3. CONFIGURACIÓN GLOBAL (NOTIFICACIONES WHATSAPP/SMTP + PLANTILLAS HTML)
     // =========================================================================
     public static function obtenerConfiguracion(): void
     {
@@ -398,10 +397,21 @@ class MasterAdminController
             $mapa[$row['clave']] = $row['valor'];
         }
 
+        $plantillasDefecto = MailerService::plantillasHtmlDefecto();
+        foreach ($plantillasDefecto as $clave => $meta) {
+            if (empty($mapa[$clave])) {
+                $mapa[$clave] = $meta['html'];
+            }
+            if (empty($mapa[$clave . '_asunto'])) {
+                $mapa[$clave . '_asunto'] = $meta['asunto'];
+            }
+        }
+
         echo json_encode([
-            'status'        => 'success',
-            'configuracion' => $mapa,
-            'detalle'       => $items,
+            'status'             => 'success',
+            'configuracion'      => $mapa,
+            'plantillas_meta'    => $plantillasDefecto,
+            'detalle'            => $items,
         ], JSON_UNESCAPED_UNICODE);
     }
 
@@ -411,11 +421,13 @@ class MasterAdminController
         self::validarMasterAdmin($pdo, $input);
 
         $clavesPermitidas = [
+            // WhatsApp Evolution API
             'whatsapp_otp_activo',
             'evolution_url',
             'evolution_instance',
             'evolution_apikey',
             'whatsapp_plantilla_otp',
+            // Servidor SMTP
             'smtp_activo',
             'smtp_host',
             'smtp_port',
@@ -424,7 +436,15 @@ class MasterAdminController
             'smtp_pass',
             'smtp_from_email',
             'smtp_from_name',
+            // Plantillas HTML y Asuntos
             'email_plantilla_otp',
+            'email_plantilla_otp_asunto',
+            'email_plantilla_bienvenida_medico',
+            'email_plantilla_bienvenida_medico_asunto',
+            'email_plantilla_cita_confirmada',
+            'email_plantilla_cita_confirmada_asunto',
+            'email_plantilla_documento_medico',
+            'email_plantilla_documento_medico_asunto',
         ];
 
         $stmt = $pdo->prepare("
@@ -446,7 +466,7 @@ class MasterAdminController
 
         echo json_encode([
             'status'       => 'success',
-            'mensaje'      => "Configuración de notificaciones guardada ($actualizados parámetros).",
+            'mensaje'      => "Configuración de correo y plantillas guardada ($actualizados parámetros).",
             'actualizados' => $actualizados,
         ], JSON_UNESCAPED_UNICODE);
     }
@@ -541,18 +561,34 @@ class MasterAdminController
             ];
         }
 
-        $html = "
-            <div style='font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #e5e7eb;border-radius:12px;'>
-                <h2 style='color:#C2186B;margin-top:0;'>Prueba de Configuración SMTP</h2>
-                <p>Este es un correo de verificación enviado desde el panel <strong>Master Admin</strong>.</p>
-                <p style='background:#fdf2f8;padding:12px;border-radius:8px;font-weight:bold;color:#4A0E2E;'>
-                    Código de prueba OTP: 948210
-                </p>
-                <p style='font-size:12px;color:#6b7280;'>Fecha y hora del servidor: " . date('d/m/Y H:i:s') . "</p>
-            </div>
-        ";
+        $variablesPrueba = [
+            '{nombre}'       => 'María Rodríguez (Prueba)',
+            '{codigo}'       => '948210',
+            '{medico}'       => 'Dr. Carlos Méndez',
+            '{especialidad}' => 'Ginecología y Obstetricia',
+            '{fecha}'        => date('d/m/Y'),
+            '{hora}'         => '10:30 AM',
+            '{sede}'         => 'Consultorio Principal - Torre Médica',
+            '{whatsapp}'     => '584121234567',
+            '{enlace_pdf}'   => 'https://api.ginevapp.com',
+        ];
 
-        $resultado = MailerService::enviarCorreo($destino, 'Prueba SMTP - Sistema Médico', $html, $override);
+        $asunto = trim($input['asunto_prueba'] ?? '');
+        $html   = trim($input['html_prueba'] ?? '');
+
+        if ($html !== '') {
+            if ($asunto === '') {
+                $asunto = 'Prueba de Plantilla HTML - GinevApp';
+            }
+            foreach ($variablesPrueba as $tag => $val) {
+                $asunto = str_replace($tag, $val, $asunto);
+                $html   = str_replace($tag, $val, $html);
+            }
+            $resultado = MailerService::enviarCorreo($destino, $asunto, $html, $override);
+        } else {
+            $resultado = MailerService::enviarConPlantilla($destino, 'email_plantilla_otp', $variablesPrueba, $override);
+        }
+
         if (!$resultado['ok']) {
             http_response_code(502);
             echo json_encode(['status' => 'error', 'mensaje' => $resultado['error']], JSON_UNESCAPED_UNICODE);
@@ -753,7 +789,6 @@ class MasterAdminController
         self::validarMasterAdmin($pdo);
         self::asegurarEstructura($pdo);
 
-        // Marcar automáticamente como vencidas las suscripciones cuya fecha_fin ya pasó
         $pdo->exec("UPDATE gm_suscripciones SET estatus = 'vencida' WHERE estatus = 'activa' AND fecha_fin < CURDATE()");
 
         $stmt = $pdo->query("
@@ -816,7 +851,6 @@ class MasterAdminController
             ? trim($input['fecha_fin'])
             : date('Y-m-d', strtotime($fechaIni . " +{$dias} days"));
 
-        // Marcar suscripciones activas previas de este usuario como renovadas/reemplazadas
         $pdo->prepare("UPDATE gm_suscripciones SET estatus = 'reemplazada' WHERE usuario_id = :uid AND estatus = 'activa'")
             ->execute([':uid' => $usuarioId]);
 
@@ -840,7 +874,6 @@ class MasterAdminController
             ':notas'  => $notas,
         ]);
 
-        // Activar automáticamente la cuenta del usuario si estaba pendiente
         $pdo->prepare("UPDATE gm_usuarios_extendidos SET estatus = 'activo' WHERE user_id = :uid AND estatus = 'pendiente'")
             ->execute([':uid' => $usuarioId]);
 
