@@ -4,9 +4,13 @@ ini_set('display_errors', '0');
 error_reporting(E_ALL);
 ob_start();
 
-header("Access-Control-Allow-Origin: *");
+// Cabeceras CORS globales (deben enviarse antes de cualquier salida o redirección)
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '*';
+header("Access-Control-Allow-Origin: " . ($origin !== '' ? $origin : '*'));
+header("Vary: Origin");
 header("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Requested-With");
+header("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Requested-With, apikey");
+header("Access-Control-Max-Age: 86400");
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     if (ob_get_length()) {
@@ -98,6 +102,24 @@ if (isset($_GET['wpgm_marcar_llegada']) && $_GET['wpgm_marcar_llegada'] == '1') 
 
 $rawUri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '/';
 $uri = ($rawUri !== '/' && substr($rawUri, -1) === '/') ? rtrim($rawUri, '/') : $rawUri;
+
+// Normalizar si el proxy inverso de Easypanel/Traefik recortó el prefijo /api
+$rutasSinPrefijoApi = [
+    '/marcar-llegada',
+    '/sala-espera',
+    '/validar-informe',
+    '/validar-presupuesto',
+    '/validar-factura',
+];
+if (
+    $uri !== '/' &&
+    strpos($uri, '/api') !== 0 &&
+    strpos($uri, '/uploads/') !== 0 &&
+    !in_array($uri, $rutasSinPrefijoApi, true)
+) {
+    $uri = '/api' . $uri;
+}
+
 $method = $_SERVER['REQUEST_METHOD'];
 
 $rawBody = file_get_contents('php://input');
