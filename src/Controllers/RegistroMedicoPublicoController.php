@@ -10,23 +10,43 @@ class RegistroMedicoPublicoController {
     public static function asegurarEsquemaSuscripciones(PDO $pdo): void {
         try {
             $pdo->exec("
-                CREATE TABLE IF NOT EXISTS `gm_suscripciones_medicos` (
-                    `id` mediumint(9) NOT NULL AUTO_INCREMENT,
-                    `medico_id` bigint(20) NOT NULL,
-                    `plan_nombre` varchar(100) NOT NULL DEFAULT 'Plan Básico',
-                    `precio_usd` decimal(10,2) NOT NULL DEFAULT 25.00,
-                    `duracion_dias` int(4) NOT NULL DEFAULT 30,
-                    `es_trial` tinyint(1) NOT NULL DEFAULT 1,
-                    `dias_trial` int(4) NOT NULL DEFAULT 30,
+                CREATE TABLE IF NOT EXISTS `gm_planes` (
+                    `id` int(11) NOT NULL AUTO_INCREMENT,
+                    `nombre` varchar(120) NOT NULL,
+                    `descripcion` text DEFAULT NULL,
+                    `rol_objetivo` varchar(30) NOT NULL DEFAULT 'gm_medico',
+                    `precio_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+                    `duracion_dias` int(5) NOT NULL DEFAULT 30,
+                    `limite_pacientes` int(11) NOT NULL DEFAULT 0,
+                    `limite_citas_mes` int(11) NOT NULL DEFAULT 0,
+                    `limite_asistentes` int(5) NOT NULL DEFAULT 1,
+                    `caracteristicas_json` longtext DEFAULT NULL,
+                    `destacado` tinyint(1) NOT NULL DEFAULT 0,
+                    `estado` varchar(20) NOT NULL DEFAULT 'activo',
+                    `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+                    `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (`id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            ");
+
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `gm_suscripciones` (
+                    `id` int(11) NOT NULL AUTO_INCREMENT,
+                    `usuario_id` bigint(20) NOT NULL,
+                    `plan_id` int(11) NOT NULL,
                     `fecha_inicio` date NOT NULL,
-                    `fecha_vencimiento` date NOT NULL,
-                    `estado` varchar(30) NOT NULL DEFAULT 'trial_activo',
-                    `metodo_pago` varchar(80) DEFAULT 'prueba_gratuita',
-                    `referencia_pago` varchar(100) DEFAULT '',
-                    `fecha_creacion` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    `fecha_fin` date NOT NULL,
+                    `monto_usd` decimal(10,2) NOT NULL DEFAULT 0.00,
+                    `metodo_pago` varchar(60) DEFAULT 'Transferencia / Zelle',
+                    `referencia_pago` varchar(120) DEFAULT NULL,
+                    `notas` text DEFAULT NULL,
+                    `estatus` varchar(30) NOT NULL DEFAULT 'activa',
+                    `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+                    `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                     PRIMARY KEY (`id`),
-                    INDEX `idx_susc_medico` (`medico_id`, `estado`),
-                    INDEX `idx_susc_venc` (`fecha_vencimiento`)
+                    INDEX `idx_suscripcion_usuario` (`usuario_id`),
+                    INDEX `idx_suscripcion_plan` (`plan_id`),
+                    INDEX `idx_suscripcion_estatus` (`estatus`, `fecha_fin`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             ");
 
@@ -71,7 +91,60 @@ class RegistroMedicoPublicoController {
     }
 
     /**
-     * Divide una cadena de nombres o apellidos en [primero, segundo] respetando espacios y partículas (De, Del, La, Los, San).
+     * GET /api/publico/registro-medico/planes
+     * Devuelve los planes activos creados en el Dashboard Master (gm_planes) para médicos.
+     */
+    public static function listarPlanesPublicos(): void {
+        try {
+            $pdo = Database::conectar();
+            self::asegurarEsquemaSuscripciones($pdo);
+
+            $stmt = $pdo->query("
+                SELECT id, nombre, descripcion, rol_objetivo, precio_usd, duracion_dias,
+                       limite_pacientes, limite_citas_mes, limite_asistentes,
+                       caracteristicas_json, destacado
+                FROM gm_planes
+                WHERE estado = 'activo' AND rol_objetivo IN ('gm_medico', 'medico', 'todos')
+                ORDER BY destacado DESC, precio_usd ASC, id ASC
+            ");
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $planes = [];
+            foreach ($rows as $r) {
+                $caract = [];
+                if (!empty($r['caracteristicas_json'])) {
+                    $dec = json_decode((string)$r['caracteristicas_json'], true);
+                    if (is_array($dec)) {
+                        $caract = array_values(array_map('strval', $dec));
+                    }
+                }
+                $planes[] = [
+                    'id'                => (int)$r['id'],
+                    'nombre'            => (string)$r['nombre'],
+                    'descripcion'       => (string)($r['descripcion'] ?? ''),
+                    'precio_usd'        => (float)$r['precio_usd'],
+                    'duracion_dias'     => (int)$r['duracion_dias'],
+                    'limite_pacientes'  => (int)$r['limite_pacientes'],
+                    'limite_citas_mes'  => (int)$r['limite_citas_mes'],
+                    'limite_asistentes' => (int)$r['limite_asistentes'],
+                    'caracteristicas'   => $caract,
+                    'destacado'         => ((int)$r['destacado']) === 1,
+                    'dias_trial'        => 30,
+                ];
+            }
+
+            echo json_encode([
+                "status" => "success",
+                "planes" => $planes
+            ], JSON_UNESCAPED_UNICODE);
+        } catch (Exception $e) {
+            http_response_code(500);
+            echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        }
+    }
+
+    /**
+     * Divide una cadena de nombres o apellidos en [primero, segundo] respetando espacios y partículas.
      */
     private static function separarPrimeroYSegundo(string $texto): array {
         $limpio = trim(preg_replace('/\s+/', ' ', $texto));
@@ -452,10 +525,6 @@ class RegistroMedicoPublicoController {
         }
     }
 
-    /**
-     * Lee directamente los campos evolution_url, evolution_instance y evolution_apikey
-     * desde la tabla gm_configuracion en MySQL (con respaldo en getenv).
-     */
     private static function obtenerConfigEvolution(PDO $pdo): array {
         $url  = '';
         $inst = '';
@@ -474,21 +543,6 @@ class RegistroMedicoPublicoController {
                 $url  = trim((string)($kv['evolution_url'] ?? ''));
                 $inst = trim((string)($kv['evolution_instance'] ?? ''));
                 $key  = trim((string)($kv['evolution_apikey'] ?? ''));
-            }
-
-            if ($url === '' || $inst === '' || $key === '') {
-                $row = $pdo->query("SELECT * FROM `gm_configuracion` LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-                if ($row) {
-                    if ($url === '' && !empty($row['evolution_url'])) {
-                        $url = trim((string)$row['evolution_url']);
-                    }
-                    if ($inst === '' && !empty($row['evolution_instance'])) {
-                        $inst = trim((string)$row['evolution_instance']);
-                    }
-                    if ($key === '' && !empty($row['evolution_apikey'])) {
-                        $key = trim((string)$row['evolution_apikey']);
-                    }
-                }
             }
         } catch (Exception $e) {}
 
@@ -523,6 +577,7 @@ class RegistroMedicoPublicoController {
             $telefono   = trim((string)($input['whatsapp'] ?? ''));
             $email      = trim((string)($input['email'] ?? ''));
             $cedula     = preg_replace('/[^0-9A-Za-z]/', '', (string)($input['cedula'] ?? ''));
+            $planNombre = trim((string)($input['plan_nombre'] ?? 'Plan Seleccionado'));
 
             $whatsappNorm = self::normalizarWhatsapp($codigoPais, $telefono);
             if (strlen($whatsappNorm) < 9) {
@@ -558,7 +613,7 @@ class RegistroMedicoPublicoController {
 
             $evo = self::obtenerConfigEvolution($pdo);
             if ($evo['url'] !== '' && $evo['apikey'] !== '' && $evo['instance'] !== '') {
-                $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu Plan Básico.";
+                $mensajeWa = "🩺 *GinevApp - Registro de Médicos*\n\nTu código de verificación es: *{$codigo}*\n\nExpira en 15 minutos. Incluye *30 días de prueba gratuita* en tu *{$planNombre}*.";
                 $endpoint = $evo['url'] . '/message/sendText/' . rawurlencode($evo['instance']);
 
                 $ch = curl_init($endpoint);
@@ -642,10 +697,6 @@ class RegistroMedicoPublicoController {
         return $slugFinal;
     }
 
-    /**
-     * Guarda metadatos siguiendo exactamente el patrón de gm_medico_meta
-     * (id, medico_id, meta_key, meta_value, updated_at) como el médico 1001.
-     */
     private static function guardarMetaMedico(PDO $pdo, int $medicoId, string $key, string $value): void {
         $stmt = $pdo->prepare("
             INSERT INTO `gm_medico_meta` (`medico_id`, `meta_key`, `meta_value`)
@@ -700,6 +751,7 @@ class RegistroMedicoPublicoController {
             $whatsapp        = self::normalizarWhatsapp($codigoPais, (string)($input['whatsapp'] ?? ''));
             $codigoOtp       = trim((string)($input['codigo_otp'] ?? ''));
             $sacsVerif       = !empty($input['sacs_verificado']) ? 1 : 0;
+            $planIdReq       = (int)($input['plan_id'] ?? 0);
 
             if ($cedula === '' || $nombre === '' || $apellido === '' || $ocupacion === '' || $especialidad === '' || $mpps === '' || $whatsapp === '' || $codigoOtp === '') {
                 http_response_code(400);
@@ -754,6 +806,27 @@ class RegistroMedicoPublicoController {
                 return;
             }
 
+            // Resolver el plan seleccionado desde gm_planes (creados en el Dashboard Master)
+            $planRow = null;
+            if ($planIdReq > 0) {
+                $stmtPlan = $pdo->prepare("SELECT * FROM gm_planes WHERE id = :pid AND estado = 'activo' LIMIT 1");
+                $stmtPlan->execute([':pid' => $planIdReq]);
+                $planRow = $stmtPlan->fetch(PDO::FETCH_ASSOC);
+            }
+            if (!$planRow) {
+                $planRow = $pdo->query("
+                    SELECT * FROM gm_planes
+                    WHERE estado = 'activo' AND rol_objetivo IN ('gm_medico', 'medico', 'todos')
+                    ORDER BY destacado DESC, precio_usd ASC, id ASC
+                    LIMIT 1
+                ")->fetch(PDO::FETCH_ASSOC);
+            }
+
+            $planIdFinal     = $planRow ? (int)$planRow['id'] : 1;
+            $planNombreFinal = $planRow ? (string)$planRow['nombre'] : 'Plan Básico';
+            $precioUsdFinal  = $planRow ? (float)$planRow['precio_usd'] : 25.00;
+            $duracionFinal   = $planRow ? (int)$planRow['duracion_dias'] : 30;
+
             $pdo->beginTransaction();
 
             $pdo->prepare("UPDATE gm_otp_codigos SET usado = 1 WHERE id = :id")->execute([':id' => $otpId]);
@@ -767,7 +840,6 @@ class RegistroMedicoPublicoController {
                 $fechaNac = null;
             }
 
-            // Correlativo de médicos partiendo desde 1000 (1001, 1002, ...)
             $maxUserId = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 1000) FROM gm_usuarios_extendidos")->fetchColumn();
             $nuevoUserId = $maxUserId + 1;
 
@@ -808,26 +880,26 @@ class RegistroMedicoPublicoController {
             ]);
 
             $fechaInicio = date('Y-m-d');
-            $fechaVenc   = date('Y-m-d', strtotime('+30 days'));
+            $fechaFin    = date('Y-m-d', strtotime('+30 days'));
 
-            $sqlSusc = "INSERT INTO gm_suscripciones_medicos (
-                medico_id, plan_nombre, precio_usd, duracion_dias,
-                es_trial, dias_trial, fecha_inicio, fecha_vencimiento,
-                estado, metodo_pago
+            // Registrar la suscripción unificada directamente en gm_suscripciones (visible en Dashboard Master)
+            $sqlSusc = "INSERT INTO gm_suscripciones (
+                usuario_id, plan_id, fecha_inicio, fecha_fin,
+                monto_usd, metodo_pago, referencia_pago, notas, estatus
             ) VALUES (
-                :mid, 'Plan Básico', 25.00, 30,
-                1, 30, :fini, :fvenc,
-                'trial_activo', 'prueba_gratuita'
+                :uid, :pid, :fini, :ffin,
+                0.00, 'Prueba Gratuita (30 días)', 'TRIAL-REGISTRO-PUBLICO', :notas, 'activa'
             )";
             $pdo->prepare($sqlSusc)->execute([
-                ':mid'   => $nuevoUserId,
+                ':uid'   => $nuevoUserId,
+                ':pid'   => $planIdFinal,
                 ':fini'  => $fechaInicio,
-                ':fvenc' => $fechaVenc
+                ':ffin'  => $fechaFin,
+                ':notas' => "Activación automática desde Registro Público con 30 días gratis ({$planNombreFinal} - \${$precioUsdFinal}/{$duracionFinal}d)"
             ]);
 
             $slugBiolink = self::generarSlugBiolink($pdo, $sexo, $nombre, $apellido, $nuevoUserId);
 
-            // Guardar metadatos en gm_medico_meta siguiendo el patrón exacto del médico 1001
             self::guardarMetaMedico($pdo, $nuevoUserId, 'mpps', $mpps);
             self::guardarMetaMedico($pdo, $nuevoUserId, 'cmm', $cmm);
             self::guardarMetaMedico($pdo, $nuevoUserId, 'ocupacion', $ocupacion);
@@ -869,21 +941,22 @@ class RegistroMedicoPublicoController {
                 'rol'              => 'gm_medico',
                 'biolink_slug'     => $slugBiolink,
                 'suscripcion'      => [
-                    'plan_nombre'       => 'Plan Básico',
-                    'precio_usd'        => 25.00,
-                    'duracion_dias'     => 30,
+                    'plan_id'           => $planIdFinal,
+                    'plan_nombre'       => $planNombreFinal,
+                    'precio_usd'        => $precioUsdFinal,
+                    'duracion_dias'     => $duracionFinal,
                     'es_trial'          => true,
                     'dias_trial'        => 30,
                     'fecha_inicio'      => $fechaInicio,
-                    'fecha_vencimiento' => $fechaVenc,
-                    'estado'            => 'trial_activo'
+                    'fecha_vencimiento' => $fechaFin,
+                    'estado'            => 'activa'
                 ]
             ];
 
             http_response_code(201);
             echo json_encode([
                 "status"      => "success",
-                "mensaje"     => "¡Registro de Médicos completado! Tu prueba gratuita de 30 días del Plan Básico ($25/mes) ya está activa.",
+                "mensaje"     => "¡Registro de Médicos completado! Tu prueba gratuita de 30 días en {$planNombreFinal} (\${$precioUsdFinal}/{$duracionFinal} días) ya está activa.",
                 "token"       => base64_encode('ginevapp_med_' . $nuevoUserId . '_' . time()),
                 "usuario"     => $usuarioData,
                 "suscripcion" => $usuarioData['suscripcion']

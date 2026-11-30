@@ -258,7 +258,12 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/publico/registro-medico/validar-sacs' && $method === 'POST') {
     RegistroMedicoPublicoController::validarMedicoSacs($input);
+} elseif ($uri === '/api/publico/registro-medico/planes' && $method === 'GET') {
+    RegistroMedicoPublicoController::listarPlanesPublicos();
 
+} elseif ($uri === '/api/publico/registro-medico/validar-sacs' && $method === 'POST') {
+    RegistroMedicoPublicoController::validarMedicoSacs($input);
+    
 } elseif ($uri === '/api/publico/registro-medico/enviar-otp' && $method === 'POST') {
     RegistroMedicoPublicoController::enviarOtpMedico($input);
 
