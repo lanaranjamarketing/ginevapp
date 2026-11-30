@@ -140,10 +140,12 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/auth/registro-completar",
             "GET /api/catalogos",
             "GET /api/configuracion/tema",
+            "GET /api/publico/ubicaciones-permitidas",
             "GET /api/publico/biolink",
             "POST /api/publico/biolink/verificar-whatsapp",
             "POST /api/publico/biolink/agendar",
             "POST /api/publico/biolink/presupuesto",
+            "GET /api/publico/registro-medico/planes",
             "POST /api/publico/registro-medico/validar-sacs",
             "POST /api/publico/registro-medico/enviar-otp",
             "POST /api/publico/registro-medico/completar",
@@ -222,7 +224,13 @@ if ($uri === '/' || $uri === '/api') {
             "DELETE /api/master/planes",
             "GET /api/master/suscripciones",
             "POST /api/master/suscripciones",
-            "POST /api/master/suscripciones/estado"
+            "POST /api/master/suscripciones/estado",
+            "GET /api/master/ubicaciones",
+            "POST /api/master/ubicaciones",
+            "POST /api/master/ubicaciones/estado",
+            "DELETE /api/master/ubicaciones",
+            "POST /api/master/ubicaciones/precargar-venezuela",
+            "POST /api/master/ajustes-operativos"
         ]
     ], JSON_UNESCAPED_UNICODE);
 
@@ -244,6 +252,9 @@ if ($uri === '/' || $uri === '/api') {
 } elseif ($uri === '/api/configuracion/tema' && $method === 'GET') {
     AuthController::obtenerTema();
 
+} elseif ($uri === '/api/publico/ubicaciones-permitidas' && $method === 'GET') {
+    MasterAdminController::listarUbicacionesPublicas();
+
 } elseif ($uri === '/api/publico/biolink' && $method === 'GET') {
     BiolinkController::obtenerBiolink();
 
@@ -256,14 +267,12 @@ if ($uri === '/' || $uri === '/api') {
 } elseif ($uri === '/api/publico/biolink/presupuesto' && $method === 'POST') {
     BiolinkController::solicitarPresupuesto($input);
 
-} elseif ($uri === '/api/publico/registro-medico/validar-sacs' && $method === 'POST') {
-    RegistroMedicoPublicoController::validarMedicoSacs($input);
 } elseif ($uri === '/api/publico/registro-medico/planes' && $method === 'GET') {
     RegistroMedicoPublicoController::listarPlanesPublicos();
 
 } elseif ($uri === '/api/publico/registro-medico/validar-sacs' && $method === 'POST') {
     RegistroMedicoPublicoController::validarMedicoSacs($input);
-    
+
 } elseif ($uri === '/api/publico/registro-medico/enviar-otp' && $method === 'POST') {
     RegistroMedicoPublicoController::enviarOtpMedico($input);
 
@@ -568,6 +577,24 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/master/suscripciones/estado' && $method === 'POST') {
     MasterAdminController::cambiarEstadoSuscripcion($input);
+
+} elseif ($uri === '/api/master/ubicaciones' && $method === 'GET') {
+    MasterAdminController::listarUbicacionesMaster();
+
+} elseif ($uri === '/api/master/ubicaciones' && $method === 'POST') {
+    MasterAdminController::guardarUbicacion($input);
+
+} elseif ($uri === '/api/master/ubicaciones/estado' && $method === 'POST') {
+    MasterAdminController::cambiarEstadoUbicacion($input);
+
+} elseif ($uri === '/api/master/ubicaciones' && $method === 'DELETE') {
+    MasterAdminController::eliminarUbicacion();
+
+} elseif ($uri === '/api/master/ubicaciones/precargar-venezuela' && $method === 'POST') {
+    MasterAdminController::precargarVenezuela($input);
+
+} elseif ($uri === '/api/master/ajustes-operativos' && $method === 'POST') {
+    MasterAdminController::guardarAjustesOperativos($input);
 
 } else {
     http_response_code(404);

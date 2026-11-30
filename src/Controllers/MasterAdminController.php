@@ -89,6 +89,20 @@ class MasterAdminController
             `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             PRIMARY KEY (`id`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS `gm_ubicaciones_permitidas` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `pais` varchar(100) NOT NULL,
+            `codigo_pais` varchar(10) DEFAULT '+58',
+            `bandera` varchar(16) DEFAULT '🇻🇪',
+            `estado` varchar(120) NOT NULL,
+            `ciudad` varchar(120) NOT NULL,
+            `activo` tinyint(1) NOT NULL DEFAULT 1,
+            `created_at` datetime DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `uk_pais_estado_ciudad` (`pais`, `estado`, `ciudad`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;");
     }
 
     // =========================================================================
@@ -901,5 +915,349 @@ class MasterAdminController
             ->execute([':est' => $estatus, ':id' => $id]);
 
         echo json_encode(['status' => 'success', 'mensaje' => "Suscripción marcada como '$estatus'."], JSON_UNESCAPED_UNICODE);
+    }
+
+    // =========================================================================
+    // 5. COBERTURA GEOGRÁFICA PERMITIDA (PAÍS / ESTADO / CIUDAD) Y AJUSTES
+    // =========================================================================
+    public static function listarUbicacionesPublicas(): void
+    {
+        $pdo = Database::conectar();
+        self::asegurarEstructura($pdo);
+
+        $stmt = $pdo->query("
+            SELECT id, pais, codigo_pais, bandera, estado, ciudad
+            FROM gm_ubicaciones_permitidas
+            WHERE activo = 1
+            ORDER BY pais ASC, estado ASC, ciudad ASC
+        ");
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $arbol = [];
+        foreach ($rows as $r) {
+            $p = $r['pais'];
+            $e = $r['estado'];
+            if (!isset($arbol[$p])) {
+                $arbol[$p] = [
+                    'pais'        => $p,
+                    'codigo_pais' => $r['codigo_pais'] ?? '',
+                    'bandera'     => $r['bandera'] ?? '🌐',
+                    'estados'     => [],
+                ];
+            }
+            if (!isset($arbol[$p]['estados'][$e])) {
+                $arbol[$p]['estados'][$e] = [];
+            }
+            $arbol[$p]['estados'][$e][] = [
+                'id'     => (int)$r['id'],
+                'ciudad' => $r['ciudad'],
+            ];
+        }
+
+        $paisesLista = [];
+        foreach ($arbol as $pData) {
+            $estadosLista = [];
+            foreach ($pData['estados'] as $estNombre => $ciudades) {
+                $estadosLista[] = [
+                    'estado'   => $estNombre,
+                    'ciudades' => $ciudades,
+                ];
+            }
+            $pData['estados'] = $estadosLista;
+            $paisesLista[] = $pData;
+        }
+
+        echo json_encode([
+            'status'      => 'success',
+            'ubicaciones' => $rows,
+            'jerarquia'   => $paisesLista,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function listarUbicacionesMaster(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $ubicaciones = $pdo->query("
+            SELECT * FROM gm_ubicaciones_permitidas
+            ORDER BY pais ASC, estado ASC, ciudad ASC
+        ")->fetchAll(PDO::FETCH_ASSOC);
+
+        $medicos = $pdo->query("
+            SELECT u.user_id, u.pais, u.estado, u.direccion_detalle, u.estatus,
+                   (SELECT m.meta_value FROM gm_medico_meta m WHERE m.medico_id = u.user_id AND m.meta_key = 'sedes_multiples' LIMIT 1) AS sedes_json
+            FROM gm_usuarios_extendidos u
+            WHERE u.rol_medico IN ('gm_medico', 'medico')
+        ")->fetchAll(PDO::FETCH_ASSOC);
+
+        $conteoPais   = [];
+        $conteoEstado = [];
+        $conteoCiudad = [];
+
+        $normalizar = static function (?string $v): string {
+            return mb_strtolower(trim((string)$v), 'UTF-8');
+        };
+
+        foreach ($medicos as $med) {
+            $pBase = $normalizar($med['pais'] ?? 'Venezuela');
+            $eBase = $normalizar($med['estado'] ?? '');
+            $sedes = json_decode($med['sedes_json'] ?? '[]', true);
+
+            $paisesMed   = [];
+            $estadosMed  = [];
+            $ciudadesMed = [];
+
+            if (is_array($sedes) && count($sedes) > 0) {
+                foreach ($sedes as $sede) {
+                    $sp = $normalizar($sede['pais'] ?? $med['pais'] ?? 'Venezuela');
+                    $se = $normalizar($sede['estado'] ?? $med['estado'] ?? '');
+                    $sc = $normalizar($sede['ciudad'] ?? '');
+
+                    if ($sp !== '') {
+                        $paisesMed[$sp] = true;
+                    }
+                    if ($sp !== '' && $se !== '') {
+                        $estadosMed["$sp|$se"] = true;
+                    }
+                    if ($sp !== '' && $se !== '' && $sc !== '') {
+                        $ciudadesMed["$sp|$se|$sc"] = true;
+                    }
+                }
+            } else {
+                if ($pBase !== '') {
+                    $paisesMed[$pBase] = true;
+                }
+                if ($pBase !== '' && $eBase !== '') {
+                    $estadosMed["$pBase|$eBase"] = true;
+                }
+            }
+
+            foreach (array_keys($paisesMed) as $k) {
+                $conteoPais[$k] = ($conteoPais[$k] ?? 0) + 1;
+            }
+            foreach (array_keys($estadosMed) as $k) {
+                $conteoEstado[$k] = ($conteoEstado[$k] ?? 0) + 1;
+            }
+            foreach (array_keys($ciudadesMed) as $k) {
+                $conteoCiudad[$k] = ($conteoCiudad[$k] ?? 0) + 1;
+            }
+        }
+
+        foreach ($ubicaciones as &$u) {
+            $pk = $normalizar($u['pais']);
+            $ek = $pk . '|' . $normalizar($u['estado']);
+            $ck = $ek . '|' . $normalizar($u['ciudad']);
+
+            $u['medicos_pais']   = $conteoPais[$pk] ?? 0;
+            $u['medicos_estado'] = $conteoEstado[$ek] ?? 0;
+            $u['medicos_ciudad'] = $conteoCiudad[$ck] ?? 0;
+        }
+
+        echo json_encode([
+            'status'        => 'success',
+            'ubicaciones'   => $ubicaciones,
+            'total_medicos' => count($medicos),
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarUbicacion(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $id         = (int)($input['id'] ?? 0);
+        $pais       = trim($input['pais'] ?? '');
+        $codigoPais = trim($input['codigo_pais'] ?? '+58');
+        $bandera    = trim($input['bandera'] ?? '🌐');
+        $estado     = trim($input['estado'] ?? '');
+        $ciudad     = trim($input['ciudad'] ?? '');
+        $activo     = isset($input['activo']) ? ((int)$input['activo'] ? 1 : 0) : 1;
+
+        if ($pais === '' || $estado === '' || $ciudad === '') {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'País, Estado y Ciudad son obligatorios.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        if ($id > 0) {
+            $stmt = $pdo->prepare("
+                UPDATE gm_ubicaciones_permitidas
+                SET pais = :p, codigo_pais = :cp, bandera = :b, estado = :e, ciudad = :c, activo = :a
+                WHERE id = :id
+            ");
+            $stmt->execute([
+                ':p'  => $pais,
+                ':cp' => $codigoPais,
+                ':b'  => $bandera !== '' ? $bandera : '🌐',
+                ':e'  => $estado,
+                ':c'  => $ciudad,
+                ':a'  => $activo,
+                ':id' => $id,
+            ]);
+            echo json_encode(['status' => 'success', 'mensaje' => 'Ubicación actualizada correctamente.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_ubicaciones_permitidas (pais, codigo_pais, bandera, estado, ciudad, activo)
+            VALUES (:p, :cp, :b, :e, :c, :a)
+            ON DUPLICATE KEY UPDATE
+                codigo_pais = VALUES(codigo_pais),
+                bandera = VALUES(bandera),
+                activo = VALUES(activo)
+        ");
+        $stmt->execute([
+            ':p'  => $pais,
+            ':cp' => $codigoPais,
+            ':b'  => $bandera !== '' ? $bandera : '🌐',
+            ':e'  => $estado,
+            ':c'  => $ciudad,
+            ':a'  => $activo,
+        ]);
+
+        echo json_encode(['status' => 'success', 'mensaje' => "Ubicación '$ciudad, $estado ($pais)' agregada."], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function cambiarEstadoUbicacion(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $id     = (int)($input['id'] ?? 0);
+        $activo = !empty($input['activo']) ? 1 : 0;
+
+        if ($id <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'ID de ubicación inválido.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $pdo->prepare("UPDATE gm_ubicaciones_permitidas SET activo = :a WHERE id = :id")
+            ->execute([':a' => $activo, ':id' => $id]);
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => $activo ? 'Ubicación habilitada para sedes.' : 'Ubicación deshabilitada.',
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function eliminarUbicacion(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $id = (int)($_GET['id'] ?? 0);
+        if ($id <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'ID de ubicación inválido.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $pdo->prepare("DELETE FROM gm_ubicaciones_permitidas WHERE id = :id")->execute([':id' => $id]);
+        echo json_encode(['status' => 'success', 'mensaje' => 'Ubicación eliminada del catálogo.'], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function precargarVenezuela(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+        self::asegurarEstructura($pdo);
+
+        $catalogoVe = [
+            'Distrito Capital' => ['Caracas'],
+            'Miranda'          => ['Chacao', 'Baruta', 'El Hatillo', 'Sucre (Petare)', 'Los Teques', 'Guarenas', 'Guatire'],
+            'Zulia'            => ['Maracaibo', 'San Francisco', 'Cabimas', 'Ciudad Ojeda'],
+            'Carabobo'         => ['Valencia', 'Naguanagua', 'San Diego', 'Puerto Cabello', 'Guacara'],
+            'Aragua'           => ['Maracay', 'Turmero', 'Cagua', 'La Victoria'],
+            'Lara'             => ['Barquisimeto', 'Cabudare', 'Carora'],
+            'Anzoátegui'       => ['Barcelona', 'Lechería', 'Puerto La Cruz', 'El Tigre'],
+            'Bolívar'          => ['Puerto Ordaz', 'San Félix', 'Ciudad Bolívar'],
+            'Táchira'          => ['San Cristóbal', 'Táriba', 'San Antonio del Táchira'],
+            'Mérida'           => ['Mérida', 'El Vigía', 'Ejido'],
+            'Nueva Esparta'    => ['Porlamar', 'Pampatar', 'La Asunción'],
+            'Falcón'           => ['Coro', 'Punto Fijo'],
+            'Monagas'          => ['Maturín'],
+            'Sucre'            => ['Cumaná', 'Carúpano'],
+            'Portuguesa'       => ['Acarigua', 'Araure', 'Guanare'],
+            'Barinas'          => ['Barinas'],
+            'Trujillo'         => ['Valera', 'Trujillo'],
+            'Yaracuy'          => ['San Felipe'],
+            'La Guaira'        => ['La Guaira', 'Catia La Mar', 'Macuto'],
+            'Guárico'          => ['San Juan de los Morros', 'Calabozo', 'Valle de la Pascua'],
+            'Apure'            => ['San Fernando de Apure'],
+            'Cojedes'          => ['San Carlos'],
+            'Delta Amacuro'    => ['Tucupita'],
+            'Amazonas'         => ['Puerto Ayacucho'],
+        ];
+
+        $stmt = $pdo->prepare("
+            INSERT IGNORE INTO gm_ubicaciones_permitidas (pais, codigo_pais, bandera, estado, ciudad, activo)
+            VALUES ('Venezuela', '+58', '🇻🇪', :e, :c, 1)
+        ");
+
+        $insertados = 0;
+        foreach ($catalogoVe as $estado => $ciudades) {
+            foreach ($ciudades as $ciudad) {
+                $stmt->execute([':e' => $estado, ':c' => $ciudad]);
+                if ($stmt->rowCount() > 0) {
+                    $insertados++;
+                }
+            }
+        }
+
+        echo json_encode([
+            'status'     => 'success',
+            'mensaje'    => "Catálogo base de Venezuela procesado ($insertados nuevas ciudades agregadas).",
+            'insertados' => $insertados,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarAjustesOperativos(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $clavesPermitidas = [
+            'plataforma_nombre',
+            'plataforma_tagline',
+            'soporte_whatsapp',
+            'soporte_email',
+            'registro_medicos_activo',
+            'registro_pacientes_activo',
+            'aprobacion_manual_medicos',
+            'otp_expiracion_minutos',
+            'modo_mantenimiento',
+            'mensaje_mantenimiento',
+            'url_terminos',
+            'url_privacidad',
+        ];
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_configuracion (clave, valor)
+            VALUES (:clave, :valor)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor)
+        ");
+
+        $actualizados = 0;
+        foreach ($clavesPermitidas as $clave) {
+            if (array_key_exists($clave, $input)) {
+                $stmt->execute([
+                    ':clave' => $clave,
+                    ':valor' => trim((string)$input[$clave]),
+                ]);
+                $actualizados++;
+            }
+        }
+
+        echo json_encode([
+            'status'       => 'success',
+            'mensaje'      => "Ajustes operativos guardados ($actualizados parámetros).",
+            'actualizados' => $actualizados,
+        ], JSON_UNESCAPED_UNICODE);
     }
 }
