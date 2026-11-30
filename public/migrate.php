@@ -137,6 +137,8 @@ try {
             `tagline` text DEFAULT NULL,
             `mpps` varchar(50) DEFAULT NULL,
             `cmm` varchar(50) DEFAULT NULL,
+            `rif` varchar(30) DEFAULT NULL,
+            `sacs_verificado` tinyint(1) NOT NULL DEFAULT 0,
             `redes_sociales` text DEFAULT NULL,
             `email` varchar(100) NOT NULL,
             `rol_medico` varchar(30) NOT NULL,
@@ -146,6 +148,17 @@ try {
             PRIMARY KEY (`id`),
             INDEX `idx_rol_medico` (`rol_medico`),
             INDEX `idx_medico_vinculado` (`medico_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        "CREATE TABLE IF NOT EXISTS `gm_otp_codigos` (
+            `id` mediumint(9) NOT NULL AUTO_INCREMENT,
+            `identificador` varchar(120) NOT NULL,
+            `codigo` varchar(10) NOT NULL,
+            `expira_en` datetime NOT NULL,
+            `usado` tinyint(1) NOT NULL DEFAULT 0,
+            `fecha_creacion` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_otp_ident` (`identificador`, `usado`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         "CREATE TABLE IF NOT EXISTS `gm_medico_meta` (
@@ -334,6 +347,48 @@ try {
             INDEX `idx_cxc_vencimiento` (`fecha_vencimiento`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
+        // Cronograma detallado de cuotas individuales por Cuenta por Cobrar
+        "CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar_cuotas` (
+            `id` mediumint(9) NOT NULL AUTO_INCREMENT,
+            `cuenta_id` mediumint(9) NOT NULL,
+            `medico_id` bigint(20) NOT NULL DEFAULT 0,
+            `paciente_id` bigint(20) NOT NULL DEFAULT 0,
+            `numero_cuota` int(3) NOT NULL DEFAULT 1,
+            `total_cuotas` int(3) NOT NULL DEFAULT 1,
+            `fecha_vencimiento` date NOT NULL,
+            `monto_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+            `monto_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+            `monto_pagado_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+            `saldo_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+            `estado` varchar(30) NOT NULL DEFAULT 'pendiente',
+            `fecha_pago` datetime DEFAULT NULL,
+            `pago_cuota_id` mediumint(9) DEFAULT NULL,
+            `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_cuenta_id` (`cuenta_id`),
+            INDEX `idx_cuotas_vencimiento` (`medico_id`, `estado`, `fecha_vencimiento`),
+            INDEX `idx_cuotas_paciente` (`paciente_id`, `estado`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        // Historial de pagos y abonos aplicados a Cuentas por Cobrar / Cuotas
+        "CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar_pagos` (
+            `id` mediumint(9) NOT NULL AUTO_INCREMENT,
+            `cuenta_id` mediumint(9) NOT NULL,
+            `cuota_id` mediumint(9) DEFAULT NULL,
+            `medico_id` bigint(20) NOT NULL DEFAULT 0,
+            `paciente_id` bigint(20) NOT NULL DEFAULT 0,
+            `monto_usd` decimal(12,2) NOT NULL DEFAULT 0.00,
+            `monto_bs` decimal(14,2) NOT NULL DEFAULT 0.00,
+            `tasa_bcv` decimal(12,4) NOT NULL DEFAULT 1.0000,
+            `metodo_pago` varchar(60) NOT NULL DEFAULT 'Efectivo USD',
+            `referencia` varchar(100) DEFAULT NULL,
+            `observaciones` varchar(255) DEFAULT NULL,
+            `fecha_pago` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_pago_cuenta` (`cuenta_id`),
+            INDEX `idx_pago_cuota` (`cuota_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
         "CREATE TABLE IF NOT EXISTS `gm_presupuestos` (
             `id` int(11) NOT NULL AUTO_INCREMENT,
             `numero_presupuesto` varchar(32) DEFAULT NULL,
@@ -379,7 +434,7 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         // =========================================================================
-        // 3. TABLAS MAESTRAS DE PLANES Y SUSCRIPCIONES (MASTER ADMIN)
+        // 3. TABLAS MAESTRAS DE PLANES Y SUSCRIPCIONES (MASTER ADMIN Y REGISTRO)
         // =========================================================================
         "CREATE TABLE IF NOT EXISTS `gm_planes` (
             `id` int(11) NOT NULL AUTO_INCREMENT,
@@ -418,6 +473,25 @@ try {
             INDEX `idx_suscripcion_estatus` (`estatus`, `fecha_fin`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
+        "CREATE TABLE IF NOT EXISTS `gm_suscripciones_medicos` (
+            `id` mediumint(9) NOT NULL AUTO_INCREMENT,
+            `medico_id` bigint(20) NOT NULL,
+            `plan_nombre` varchar(100) NOT NULL DEFAULT 'Plan Básico',
+            `precio_usd` decimal(10,2) NOT NULL DEFAULT 25.00,
+            `duracion_dias` int(4) NOT NULL DEFAULT 30,
+            `es_trial` tinyint(1) NOT NULL DEFAULT 1,
+            `dias_trial` int(4) NOT NULL DEFAULT 30,
+            `fecha_inicio` date NOT NULL,
+            `fecha_vencimiento` date NOT NULL,
+            `estado` varchar(30) NOT NULL DEFAULT 'trial_activo',
+            `metodo_pago` varchar(80) DEFAULT 'prueba_gratuita',
+            `referencia_pago` varchar(100) DEFAULT '',
+            `fecha_creacion` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            INDEX `idx_susc_medico` (`medico_id`, `estado`),
+            INDEX `idx_susc_venc` (`fecha_vencimiento`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
         // =========================================================================
         // 4. TABLA DE CONFIGURACIÓN GLOBAL, SMTP, OTP Y TOKENS DINÁMICOS DE TEMA
         // =========================================================================
@@ -441,11 +515,16 @@ try {
     $pdo->exec("ALTER TABLE `gm_cuentas_por_cobrar` MODIFY COLUMN `fecha_vencimiento` date DEFAULT NULL");
     $pdo->exec("ALTER TABLE `gm_cuentas_por_cobrar` MODIFY COLUMN `descripcion` varchar(255) NOT NULL DEFAULT ''");
 
-    // Asegurar columnas de administración global en gm_usuarios_extendidos
+    // Asegurar columnas de administración global, SACS y RIF en gm_usuarios_extendidos
     $colsUsuarios = [
-        'medico_id'  => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `medico_id` bigint(20) DEFAULT NULL AFTER `rol_medico`",
-        'estatus'    => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `estatus` varchar(30) NOT NULL DEFAULT 'activo' AFTER `medico_id`",
-        'created_at' => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `created_at` datetime DEFAULT CURRENT_TIMESTAMP AFTER `estatus`",
+        'segundo_nombre'   => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `segundo_nombre` varchar(100) DEFAULT NULL AFTER `nombre`",
+        'segundo_apellido' => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `segundo_apellido` varchar(100) DEFAULT NULL AFTER `apellido`",
+        'ocupacion'        => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `ocupacion` varchar(150) DEFAULT NULL AFTER `fecha_nacimiento`",
+        'rif'              => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `rif` varchar(30) DEFAULT NULL AFTER `cmm`",
+        'sacs_verificado'  => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `sacs_verificado` tinyint(1) NOT NULL DEFAULT 0 AFTER `rif`",
+        'medico_id'        => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `medico_id` bigint(20) DEFAULT NULL AFTER `rol_medico`",
+        'estatus'          => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `estatus` varchar(30) NOT NULL DEFAULT 'activo' AFTER `medico_id`",
+        'created_at'       => "ALTER TABLE `gm_usuarios_extendidos` ADD COLUMN `created_at` datetime DEFAULT CURRENT_TIMESTAMP AFTER `estatus`",
     ];
     foreach ($colsUsuarios as $col => $alterSql) {
         $chk = $pdo->query("SHOW COLUMNS FROM `gm_usuarios_extendidos` LIKE '$col'");
@@ -496,6 +575,22 @@ try {
     ];
     foreach ($colsCxc as $col => $alterSql) {
         $chk = $pdo->query("SHOW COLUMNS FROM `gm_cuentas_por_cobrar` LIKE '$col'");
+        if ($chk && !$chk->fetch()) {
+            $pdo->exec($alterSql);
+        }
+    }
+
+    // Asegurar columnas en gm_cuentas_por_cobrar_cuotas si ya existía con esquema previo
+    $colsCxcCuotas = [
+        'medico_id'       => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `medico_id` bigint(20) NOT NULL DEFAULT 0 AFTER `cuenta_id`",
+        'paciente_id'     => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `paciente_id` bigint(20) NOT NULL DEFAULT 0 AFTER `medico_id`",
+        'monto_usd'       => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `monto_usd` decimal(12,2) NOT NULL DEFAULT 0.00 AFTER `fecha_vencimiento`",
+        'monto_cuota_usd' => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `monto_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00 AFTER `monto_usd`",
+        'saldo_cuota_usd' => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `saldo_cuota_usd` decimal(12,2) NOT NULL DEFAULT 0.00 AFTER `monto_pagado_usd`",
+        'pago_cuota_id'   => "ALTER TABLE `gm_cuentas_por_cobrar_cuotas` ADD COLUMN `pago_cuota_id` mediumint(9) DEFAULT NULL AFTER `fecha_pago`",
+    ];
+    foreach ($colsCxcCuotas as $col => $alterSql) {
+        $chk = $pdo->query("SHOW COLUMNS FROM `gm_cuentas_por_cobrar_cuotas` LIKE '$col'");
         if ($chk && !$chk->fetch()) {
             $pdo->exec($alterSql);
         }
@@ -676,7 +771,7 @@ try {
 
     echo json_encode([
         "status" => "success",
-        "mensaje" => "¡Todas las tablas del sistema médico, Master Admin, SMTP, Planes, Suscripciones y configuración dinámica fueron creados y actualizados exitosamente!"
+        "mensaje" => "¡Todas las tablas del sistema médico, cuotas, pagos, OTP, Master Admin, SMTP, Planes, Suscripciones y configuración dinámica fueron creados y actualizados exitosamente!"
     ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
 
 } catch (PDOException $e) {
