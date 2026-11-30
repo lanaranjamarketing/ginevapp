@@ -20,7 +20,7 @@ class MasterAdminController
             exit;
         }
 
-        $stmt = $pdo->prepare("SELECT id, user_id, rol_medico FROM gm_usuarios_extendidos WHERE user_id = ? OR id = ? LIMIT 1");
+        $stmt = $pdo->prepare("SELECT id, user_id, rol_medico, estatus FROM gm_usuarios_extendidos WHERE user_id = ? OR id = ? LIMIT 1");
         $stmt->execute([$masterId, $masterId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -182,7 +182,7 @@ class MasterAdminController
         }
 
         if ($busqueda !== '') {
-            $where[] = "(u.nombre LIKE :q OR u.apellido LIKE :q OR u.cedula LIKE :q OR u.whatsapp LIKE :q OR u.email LIKE :q OR u.especialidad LIKE :q)";
+            $where[] = "(u.nombre LIKE :q OR u.apellido LIKE :q OR u.cedula LIKE :q OR u.whatsapp LIKE :q OR u.email LIKE :q OR u.especialidad LIKE :q OR u.estado LIKE :q OR u.pais LIKE :q)";
             $params[':q'] = '%' . $busqueda . '%';
         }
 
@@ -190,13 +190,15 @@ class MasterAdminController
             SELECT 
                 u.*,
                 CONCAT(COALESCE(med.nombre, ''), ' ', COALESCE(med.apellido, '')) AS medico_asignado_nombre,
+                (SELECT MAX(c.fecha_cita) FROM gm_citas c WHERE c.paciente_id IN (u.user_id, u.id) AND COALESCE(c.estado_cita, '') NOT IN ('cancelada', 'Cancelada')) AS ultima_cita,
+                (SELECT COUNT(*) FROM gm_citas c WHERE c.paciente_id IN (u.user_id, u.id)) AS total_citas,
                 (SELECT p.nombre FROM gm_suscripciones s INNER JOIN gm_planes p ON s.plan_id = p.id WHERE s.usuario_id = u.user_id AND s.estatus = 'activa' ORDER BY s.fecha_fin DESC LIMIT 1) AS plan_activo,
                 (SELECT s.fecha_fin FROM gm_suscripciones s WHERE s.usuario_id = u.user_id AND s.estatus = 'activa' ORDER BY s.fecha_fin DESC LIMIT 1) AS plan_vence
             FROM gm_usuarios_extendidos u
             LEFT JOIN gm_usuarios_extendidos med ON u.medico_id = med.user_id AND u.medico_id IS NOT NULL
             WHERE " . implode(' AND ', $where) . "
             ORDER BY u.id DESC
-            LIMIT 300
+            LIMIT 1500
         ";
 
         $stmt = $pdo->prepare($sql);
@@ -421,13 +423,11 @@ class MasterAdminController
         self::validarMasterAdmin($pdo, $input);
 
         $clavesPermitidas = [
-            // WhatsApp Evolution API
             'whatsapp_otp_activo',
             'evolution_url',
             'evolution_instance',
             'evolution_apikey',
             'whatsapp_plantilla_otp',
-            // Servidor SMTP
             'smtp_activo',
             'smtp_host',
             'smtp_port',
@@ -436,7 +436,6 @@ class MasterAdminController
             'smtp_pass',
             'smtp_from_email',
             'smtp_from_name',
-            // Plantillas HTML y Asuntos
             'email_plantilla_otp',
             'email_plantilla_otp_asunto',
             'email_plantilla_bienvenida_medico',
