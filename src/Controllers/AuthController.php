@@ -51,7 +51,7 @@ class AuthController {
 
     private static function obtenerConfigEvolution($pdo) {
         self::asegurarTablas($pdo);
-        $stmt = $pdo->query("SELECT `clave`, `valor` FROM `gm_configuracion` WHERE `clave` IN ('evolution_url', 'evolution_instance', 'evolution_apikey', 'whatsapp_plantilla_otp')");
+        $stmt = $pdo->query("SELECT `clave`, `valor` FROM `gm_configuracion` WHERE `clave` IN ('evolution_url', 'evolution_instance', 'evolution_apikey', 'whatsapp_plantilla_otp', 'whatsapp_otp_activo', 'otp_expiracion_minutos')");
         $config = [];
         while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
             $config[$row['clave']] = $row['valor'];
@@ -81,13 +81,21 @@ class AuthController {
     private static function enviarWhatsApp($pdo, $whatsapp, $mensaje) {
         $config = self::obtenerConfigEvolution($pdo);
 
-        $envUrl      = getenv('EVOLUTION_URL') ?: '';
-        $envInstance = getenv('EVOLUTION_INSTANCE') ?: '';
-        $envApiKey   = getenv('EVOLUTION_APIKEY') ?: '';
+        if (isset($config['whatsapp_otp_activo']) && trim((string)$config['whatsapp_otp_activo']) === '0') {
+            throw new Exception("El envío de códigos OTP por WhatsApp está desactivado en la configuración del sistema.");
+        }
 
-        $serverUrl = trim((string)($config['evolution_url'] ?? $envUrl));
-        $instance  = trim((string)($config['evolution_instance'] ?? $envInstance));
-        $apiKey    = trim((string)($config['evolution_apikey'] ?? $envApiKey));
+        $envUrl      = trim((string)(getenv('EVOLUTION_URL') ?: ''));
+        $envInstance = trim((string)(getenv('EVOLUTION_INSTANCE') ?: ''));
+        $envApiKey   = trim((string)(getenv('EVOLUTION_APIKEY') ?: ''));
+
+        $cfgUrl      = trim((string)($config['evolution_url'] ?? ''));
+        $cfgInstance = trim((string)($config['evolution_instance'] ?? ''));
+        $cfgApiKey   = trim((string)($config['evolution_apikey'] ?? ''));
+
+        $serverUrl = $cfgUrl !== '' ? $cfgUrl : $envUrl;
+        $instance  = $cfgInstance !== '' ? $cfgInstance : $envInstance;
+        $apiKey    = $cfgApiKey !== '' ? $cfgApiKey : $envApiKey;
 
         if ($serverUrl === '' || $instance === '' || $apiKey === '') {
             throw new Exception("Los parámetros de Evolution API no están configurados en la base de datos.");
@@ -145,14 +153,22 @@ class AuthController {
             }
 
             $soloDigitos = preg_replace('/[^0-9]/', '', $identificador);
+            $busquedaWa  = $soloDigitos !== '' ? $soloDigitos : $identificador;
 
             $pdo = Database::conectar();
             $config = self::obtenerConfigEvolution($pdo);
 
-            $stmt = $pdo->prepare("SELECT id, user_id, nombre, apellido, whatsapp, rol_medico FROM gm_usuarios_extendidos WHERE whatsapp = ? OR whatsapp = ? OR cedula = ? LIMIT 1");
+            $stmt = $pdo->prepare("
+                SELECT id, user_id, nombre, apellido, whatsapp, rol_medico 
+                FROM gm_usuarios_extendidos 
+                WHERE REPLACE(REPLACE(whatsapp, '+', ''), ' ', '') = ? 
+                   OR whatsapp = ? 
+                   OR cedula = ? 
+                LIMIT 1
+            ");
             $stmt->execute([
+                $busquedaWa,
                 $identificador,
-                $soloDigitos !== '' ? $soloDigitos : $identificador,
                 $identificador
             ]);
             $usuario = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -164,14 +180,23 @@ class AuthController {
             }
 
             $whatsappDestino = preg_replace('/[^0-9]/', '', (string)$usuario['whatsapp']);
-            $codigoOtp = str_pad((string)random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
-            $expiraEn  = date('Y-m-d H:i:s', strtotime('+5 minutes'));
+            if ($whatsappDestino === '') {
+                http_response_code(400);
+                echo json_encode(["status" => "error", "mensaje" => "El usuario registrado no tiene un número de WhatsApp válido asociado."], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $minutosExp = max(1, (int)($config['otp_expiracion_minutos'] ?? 10));
+            $codigoOtp  = str_pad((string)random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+            $expiraEn   = date('Y-m-d H:i:s', strtotime("+{$minutosExp} minutes"));
 
             $pdo->prepare("DELETE FROM gm_otp_codes WHERE whatsapp = ?")->execute([$whatsappDestino]);
             $ins = $pdo->prepare("INSERT INTO gm_otp_codes (whatsapp, codigo, expira_en) VALUES (?, ?, ?)");
             $ins->execute([$whatsappDestino, $codigoOtp, $expiraEn]);
 
-            $plantilla = $config['whatsapp_plantilla_otp'] ?? 'Su código de acceso es: {codigo}';
+            $plantilla = ($config['whatsapp_plantilla_otp'] ?? '') !== ''
+                ? $config['whatsapp_plantilla_otp']
+                : 'Su código de acceso es: {codigo}';
             $mensaje   = str_replace('{codigo}', $codigoOtp, $plantilla);
 
             self::enviarWhatsApp($pdo, $whatsappDestino, $mensaje);
@@ -183,7 +208,7 @@ class AuthController {
                 "mensaje"         => "Código OTP enviado con éxito a su WhatsApp.",
                 "whatsapp"        => $whatsappDestino,
                 "whatsapp_oculto" => $waOculto,
-                "expira_segundos" => 300
+                "expira_segundos" => $minutosExp * 60
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -228,7 +253,7 @@ class AuthController {
 
             $pdo->prepare("DELETE FROM gm_otp_codes WHERE whatsapp = ?")->execute([$whatsapp]);
 
-            $userStmt = $pdo->prepare("SELECT * FROM gm_usuarios_extendidos WHERE REPLACE(whatsapp, '+', '') = ? LIMIT 1");
+            $userStmt = $pdo->prepare("SELECT * FROM gm_usuarios_extendidos WHERE REPLACE(REPLACE(whatsapp, '+', ''), ' ', '') = ? LIMIT 1");
             $userStmt->execute([$whatsapp]);
             $usuario = $userStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -270,7 +295,7 @@ class AuthController {
             $pdo = Database::conectar();
             $config = self::obtenerConfigEvolution($pdo);
 
-            $check = $pdo->prepare("SELECT id FROM gm_usuarios_extendidos WHERE cedula = ? OR REPLACE(whatsapp, '+', '') = ? LIMIT 1");
+            $check = $pdo->prepare("SELECT id FROM gm_usuarios_extendidos WHERE cedula = ? OR REPLACE(REPLACE(whatsapp, '+', ''), ' ', '') = ? LIMIT 1");
             $check->execute([$cedula, $whatsapp]);
             if ($check->fetch()) {
                 http_response_code(409);
@@ -278,14 +303,17 @@ class AuthController {
                 return;
             }
 
-            $codigoOtp = str_pad((string)random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
-            $expiraEn  = date('Y-m-d H:i:s', strtotime('+5 minutes'));
+            $minutosExp = max(1, (int)($config['otp_expiracion_minutos'] ?? 10));
+            $codigoOtp  = str_pad((string)random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+            $expiraEn   = date('Y-m-d H:i:s', strtotime("+{$minutosExp} minutes"));
 
             $pdo->prepare("DELETE FROM gm_otp_codes WHERE whatsapp = ?")->execute([$whatsapp]);
             $ins = $pdo->prepare("INSERT INTO gm_otp_codes (whatsapp, codigo, expira_en) VALUES (?, ?, ?)");
             $ins->execute([$whatsapp, $codigoOtp, $expiraEn]);
 
-            $plantilla = $config['whatsapp_plantilla_otp'] ?? 'Su código de acceso es: {codigo}';
+            $plantilla = ($config['whatsapp_plantilla_otp'] ?? '') !== ''
+                ? $config['whatsapp_plantilla_otp']
+                : 'Su código de acceso es: {codigo}';
             $mensaje   = str_replace('{codigo}', $codigoOtp, $plantilla);
 
             self::enviarWhatsApp($pdo, $whatsapp, $mensaje);
