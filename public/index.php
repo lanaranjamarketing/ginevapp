@@ -65,6 +65,9 @@ require_once __DIR__ . '/../src/Controllers/CalendarioController.php';
 if (file_exists(__DIR__ . '/../src/Controllers/CitaColaCheckInService.php')) {
     require_once __DIR__ . '/../src/Controllers/CitaColaCheckInService.php';
 }
+if (file_exists(__DIR__ . '/../src/Controllers/CitaFinanciamientoService.php')) {
+    require_once __DIR__ . '/../src/Controllers/CitaFinanciamientoService.php';
+}
 if (file_exists(__DIR__ . '/../src/Controllers/CitaMarketplaceService.php')) {
     require_once __DIR__ . '/../src/Controllers/CitaMarketplaceService.php';
 }
