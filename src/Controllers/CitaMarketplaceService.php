@@ -17,14 +17,11 @@ class CitaMarketplaceService {
         }
 
         if (preg_match('#^https?://#i', $val)) {
-            $https = preg_replace('#^http://#i', 'https://', $val);
-            // Si apunta a uploads/avatars directamente y existe endpoint de streaming, extraer basename si es local
-            return $https;
+            return preg_replace('#^http://#i', 'https://', $val);
         }
 
-        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'https';
-        $host   = $_SERVER['HTTP_HOST'] ?? 'api.ginevapp.com';
-        $base   = $scheme . '://' . $host;
+        $host = $_SERVER['HTTP_HOST'] ?? 'api.ginevapp.com';
+        $base = 'https://' . $host;
 
         if (strpos($val, '/api/medico/avatar/ver') !== false) {
             return $base . '/' . ltrim($val, '/');
@@ -39,20 +36,29 @@ class CitaMarketplaceService {
     }
 
     /**
-     * Lee todos los pares clave => valor de gm_medico_meta para un médico dado.
+     * Lee todos los pares clave => valor de gm_medico_meta buscando por cualquier ID asociado
+     * al médico (tanto user_id ej. 1001/1004 como el id de gm_usuarios_extendidos ej. 1/12).
      */
-    private static function obtenerMetaMedico(PDO $pdo, int $medicoId): array {
+    private static function obtenerMetaMedico(PDO $pdo, array $idsCandidatos): array {
         $meta = [];
+        $idsLimpios = array_values(array_unique(array_filter(array_map('intval', $idsCandidatos), static fn($v) => $v > 0)));
+        if (empty($idsLimpios)) {
+            return $meta;
+        }
+
         try {
-            $stmt = $pdo->prepare("SELECT meta_key, meta_value FROM gm_medico_meta WHERE medico_id = :mid");
-            $stmt->execute([':mid' => $medicoId]);
+            $placeholders = implode(',', array_fill(0, count($idsLimpios), '?'));
+            $stmt = $pdo->prepare("SELECT medico_id, meta_key, meta_value FROM gm_medico_meta WHERE medico_id IN ($placeholders)");
+            $stmt->execute($idsLimpios);
             while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
                 $k = trim((string)($row['meta_key'] ?? ''));
-                if ($k !== '') {
-                    $meta[$k] = $row['meta_value'];
+                $v = $row['meta_value'];
+                if ($k !== '' && $v !== null && trim((string)$v) !== '') {
+                    $meta[$k] = $v;
                 }
             }
         } catch (Exception $e) {}
+
         return $meta;
     }
 
@@ -65,7 +71,6 @@ class CitaMarketplaceService {
         try {
             $pdo = Database::conectar();
 
-            // 1. Obtener médicos desde gm_usuarios_extendidos (y complementar con wp_users si existe)
             $sql = "SELECT *
                     FROM gm_usuarios_extendidos
                     WHERE LOWER(TRIM(rol_medico)) IN ('medico', 'gm_medico')
@@ -81,17 +86,22 @@ class CitaMarketplaceService {
             $idsProcesados = [];
 
             foreach ($medicos as $med) {
-                $uid = (int)($med['user_id'] ?? 0);
+                $rowId = (int)($med['id'] ?? 0);
+                $uid   = (int)($med['user_id'] ?? 0);
                 if ($uid <= 0) {
-                    $uid = (int)($med['id'] ?? 0);
+                    $uid = $rowId;
                 }
                 if ($uid <= 0 || isset($idsProcesados[$uid])) {
                     continue;
                 }
                 $idsProcesados[$uid] = true;
 
-                // Leer metadatos enriquecidos desde gm_medico_meta
-                $meta = self::obtenerMetaMedico($pdo, $uid);
+                // Candidatos de ID (user_id como 1001/1004 y id de tabla como 1/12)
+                $idsCandidatos = array_values(array_unique(array_filter([$uid, $rowId], static fn($v) => $v > 0)));
+                $placeholdersIds = implode(',', array_fill(0, count($idsCandidatos), '?'));
+
+                // Leer metadatos enriquecidos desde gm_medico_meta usando ambos IDs
+                $meta = self::obtenerMetaMedico($pdo, $idsCandidatos);
 
                 // Nombre y apellido reales (gm_usuarios_extendidos -> gm_medico_meta -> wp_users)
                 $nombre    = trim((string)($med['nombre'] ?? $meta['nombre'] ?? $meta['first_name'] ?? ''));
@@ -126,17 +136,32 @@ class CitaMarketplaceService {
                 $estadoColRaw = trim((string)($med['estado'] ?? ''));
                 $esEstatusCuenta = in_array(strtolower($estadoColRaw), ['activo', 'inactivo', 'pendiente', 'suspendido', '1', '0'], true);
 
-                $paisBase   = trim((string)($meta['pais'] ?? $meta['pais_fiscal'] ?? $med['pais'] ?? 'Venezuela'));
-                if ($paisBase === '') {
+                $paisBase = trim((string)($meta['pais'] ?? $meta['pais_fiscal'] ?? $med['pais'] ?? 'Venezuela'));
+                if ($paisBase === '' || strtolower($paisBase) === 'null') {
                     $paisBase = 'Venezuela';
                 }
+
                 $estadoBase = trim((string)($meta['estado'] ?? $meta['estado_ubicacion'] ?? $meta['estado_fiscal'] ?? (!$esEstatusCuenta ? $estadoColRaw : '')));
+                if (strtolower($estadoBase) === 'null') {
+                    $estadoBase = '';
+                }
+
                 $ciudadBase = trim((string)($meta['ciudad'] ?? $meta['ciudad_ubicacion'] ?? $med['ciudad'] ?? ''));
-                $dirBase    = trim((string)($meta['direccion_detalle'] ?? $meta['direccion'] ?? $meta['direccion_fiscal'] ?? $med['direccion_detalle'] ?? ''));
+                if (strtolower($ciudadBase) === 'null') {
+                    $ciudadBase = '';
+                }
+                if ($ciudadBase === '' && in_array(strtoupper($estadoBase), ['CARCAS', 'CARACAS', 'DISTRITO CAPITAL', 'DTO CAPITAL'], true)) {
+                    $ciudadBase = 'Caracas';
+                }
+
+                $dirBase = trim((string)($meta['direccion_detalle'] ?? $meta['direccion'] ?? $meta['direccion_fiscal'] ?? $med['direccion_detalle'] ?? ''));
+                if (strtolower($dirBase) === 'null') {
+                    $dirBase = '';
+                }
 
                 $sedes = [];
 
-                // Fuente A: gm_medico_meta -> sedes_multiples (donde el médico guarda sus sedes + lat/lng en Ajustes)
+                // Fuente A: gm_medico_meta -> sedes_multiples
                 if (!empty($meta['sedes_multiples'])) {
                     $parsedMetaSedes = is_string($meta['sedes_multiples'])
                         ? json_decode($meta['sedes_multiples'], true)
@@ -174,8 +199,8 @@ class CitaMarketplaceService {
                 // Fuente B: Tabla dedicada gm_sedes
                 if (empty($sedes)) {
                     try {
-                        $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id = :mid");
-                        $stmtSedes->execute([':mid' => $uid]);
+                        $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id IN ($placeholdersIds)");
+                        $stmtSedes->execute($idsCandidatos);
                         $rowsSedes = $stmtSedes->fetchAll(PDO::FETCH_ASSOC);
                         foreach ($rowsSedes as $rs) {
                             $sedes[] = [
@@ -192,50 +217,42 @@ class CitaMarketplaceService {
                     } catch (Exception $e) {}
                 }
 
-                // Fuente C: gm_configuracion -> sedes_medico_{uid}
+                // Fuente C: gm_configuracion -> sedes_medico_{id}
                 if (empty($sedes)) {
-                    try {
-                        $stmtCfg = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
-                        $stmtCfg->execute([':k' => 'sedes_medico_' . $uid]);
-                        $jsonSedes = $stmtCfg->fetchColumn();
-                        if ($jsonSedes) {
-                            $parsed = json_decode((string)$jsonSedes, true);
-                            if (is_array($parsed)) {
-                                foreach ($parsed as $idx => $sItem) {
-                                    if (is_array($sItem)) {
-                                        $sedes[] = [
-                                            'id'        => $idx + 1,
-                                            'nombre'    => trim((string)($sItem['nombre'] ?? 'Sede ' . ($idx + 1))),
-                                            'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
-                                            'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
-                                            'ciudad'    => trim((string)($sItem['ciudad'] ?? $ciudadBase)),
-                                            'direccion' => trim((string)($sItem['direccion'] ?? $dirBase)),
-                                            'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
-                                            'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
-                                        ];
-                                    } elseif (is_string($sItem) && trim($sItem) !== '') {
-                                        $sedes[] = [
-                                            'id'        => $idx + 1,
-                                            'nombre'    => trim($sItem),
-                                            'pais'      => $paisBase,
-                                            'estado'    => $estadoBase,
-                                            'ciudad'    => $ciudadBase,
-                                            'direccion' => $dirBase,
-                                            'lat'       => null,
-                                            'lng'       => null,
-                                        ];
+                    foreach ($idsCandidatos as $cid) {
+                        try {
+                            $stmtCfg = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
+                            $stmtCfg->execute([':k' => 'sedes_medico_' . $cid]);
+                            $jsonSedes = $stmtCfg->fetchColumn();
+                            if ($jsonSedes) {
+                                $parsed = json_decode((string)$jsonSedes, true);
+                                if (is_array($parsed)) {
+                                    foreach ($parsed as $idx => $sItem) {
+                                        if (is_array($sItem)) {
+                                            $sedes[] = [
+                                                'id'        => $idx + 1,
+                                                'nombre'    => trim((string)($sItem['nombre'] ?? 'Sede ' . ($idx + 1))),
+                                                'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                                'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
+                                                'ciudad'    => trim((string)($sItem['ciudad'] ?? $ciudadBase)),
+                                                'direccion' => trim((string)($sItem['direccion'] ?? $dirBase)),
+                                                'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
+                                                'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
+                                            ];
+                                        }
                                     }
+                                    if (!empty($sedes)) break;
                                 }
                             }
-                        }
-                    } catch (Exception $e) {}
+                        } catch (Exception $e) {}
+                    }
                 }
 
                 // Calendario principal y respaldo de sedes desde dias_config
                 $calendarioId = 0;
                 try {
-                    $stmtCal = $pdo->prepare("SELECT id, nombre_calendario, dias_config FROM gm_calendarios WHERE medico_id = :mid ORDER BY id ASC");
-                    $stmtCal->execute([':mid' => $uid]);
+                    $stmtCal = $pdo->prepare("SELECT id, nombre_calendario, dias_config FROM gm_calendarios WHERE medico_id IN ($placeholdersIds) ORDER BY id ASC");
+                    $stmtCal->execute($idsCandidatos);
                     $cals = $stmtCal->fetchAll(PDO::FETCH_ASSOC);
                     if (!empty($cals)) {
                         $calendarioId = (int)$cals[0]['id'];
@@ -281,15 +298,15 @@ class CitaMarketplaceService {
                     ];
                 }
 
-                // Servicios y combos activos
+                // Servicios y combos activos (buscando por user_id e id de tabla)
                 $stmtServ = $pdo->prepare("
                     SELECT *
                     FROM gm_servicios
-                    WHERE medico_id = :mid
+                    WHERE medico_id IN ($placeholdersIds)
                       AND (estado IS NULL OR TRIM(LOWER(estado)) != 'inactivo')
                     ORDER BY CASE WHEN LOWER(TRIM(tipo)) = 'combo' THEN 0 ELSE 1 END, nombre_servicio ASC
                 ");
-                $stmtServ->execute([':mid' => $uid]);
+                $stmtServ->execute($idsCandidatos);
                 $servicios = $stmtServ->fetchAll(PDO::FETCH_ASSOC);
 
                 // Avatar real (gm_medico_meta -> gm_usuarios_extendidos -> gm_configuracion)
@@ -301,24 +318,28 @@ class CitaMarketplaceService {
                     ?? ''
                 ));
                 if ($avatarRaw === '') {
-                    try {
-                        $stmtMeta = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
-                        $stmtMeta->execute([':k' => 'avatar_medico_' . $uid]);
-                        $avatarRaw = trim((string)($stmtMeta->fetchColumn() ?: ''));
-                    } catch (Exception $e) {}
+                    foreach ($idsCandidatos as $cid) {
+                        try {
+                            $stmtMeta = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
+                            $stmtMeta->execute([':k' => 'avatar_medico_' . $cid]);
+                            $avatarRaw = trim((string)($stmtMeta->fetchColumn() ?: ''));
+                            if ($avatarRaw !== '') break;
+                        } catch (Exception $e) {}
+                    }
                 }
                 $avatarUrl = self::normalizarUrlAvatar($avatarRaw);
 
                 $redesRaw = $meta['redes_sociales'] ?? $med['redes_sociales'] ?? '';
                 $redesDecoded = is_string($redesRaw) ? json_decode($redesRaw, true) : $redesRaw;
 
-                $especialidad = trim((string)($meta['especialidad'] ?? $med['especialidad'] ?? ''));
-                if ($especialidad === '') {
+                // Especialidad con respaldo en 'ocupacion' de gm_usuarios_extendidos
+                $especialidad = trim((string)($meta['especialidad'] ?? $med['especialidad'] ?? $med['ocupacion'] ?? ''));
+                if ($especialidad === '' || strtolower($especialidad) === 'null') {
                     $especialidad = 'Especialista Médico';
                 }
 
                 $resultado[] = [
-                    'id'                => (int)($med['id'] ?? $uid),
+                    'id'                => $rowId,
                     'user_id'           => $uid,
                     'medico_id'         => $uid,
                     'calendario_id'     => $calendarioId,
@@ -346,7 +367,6 @@ class CitaMarketplaceService {
                 ];
             }
 
-            // Ordenar alfabéticamente por nombre real
             usort($resultado, static function (array $a, array $b): int {
                 $na = trim(($a['nombre'] ?? '') . ' ' . ($a['apellido'] ?? ''));
                 $nb = trim(($b['nombre'] ?? '') . ' ' . ($b['apellido'] ?? ''));
