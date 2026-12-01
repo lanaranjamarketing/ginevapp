@@ -8,50 +8,191 @@ use Exception;
 class CitaMarketplaceService {
 
     /**
+     * Normaliza una ruta o nombre de archivo de avatar hacia una URL pública HTTPS válida.
+     */
+    private static function normalizarUrlAvatar(?string $raw): string {
+        $val = trim((string)$raw);
+        if ($val === '' || strtolower($val) === 'null') {
+            return '';
+        }
+
+        if (preg_match('#^https?://#i', $val)) {
+            $https = preg_replace('#^http://#i', 'https://', $val);
+            // Si apunta a uploads/avatars directamente y existe endpoint de streaming, extraer basename si es local
+            return $https;
+        }
+
+        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'https';
+        $host   = $_SERVER['HTTP_HOST'] ?? 'api.ginevapp.com';
+        $base   = $scheme . '://' . $host;
+
+        if (strpos($val, '/api/medico/avatar/ver') !== false) {
+            return $base . '/' . ltrim($val, '/');
+        }
+
+        $basename = basename($val);
+        if ($basename !== '' && $basename !== '.' && $basename !== '..') {
+            return $base . '/api/medico/avatar/ver?file=' . rawurlencode($basename);
+        }
+
+        return '';
+    }
+
+    /**
+     * Lee todos los pares clave => valor de gm_medico_meta para un médico dado.
+     */
+    private static function obtenerMetaMedico(PDO $pdo, int $medicoId): array {
+        $meta = [];
+        try {
+            $stmt = $pdo->prepare("SELECT meta_key, meta_value FROM gm_medico_meta WHERE medico_id = :mid");
+            $stmt->execute([':mid' => $medicoId]);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                $k = trim((string)($row['meta_key'] ?? ''));
+                if ($k !== '') {
+                    $meta[$k] = $row['meta_value'];
+                }
+            }
+        } catch (Exception $e) {}
+        return $meta;
+    }
+
+    /**
      * Obtiene el listado público de médicos activos para el Marketplace de Servicios,
-     * incluyendo sus sedes (desde gm_sedes, gm_configuracion, dias_config o perfil),
-     * su calendario principal, avatar y catálogo de servicios/combos activos.
+     * consolidando datos reales de gm_usuarios_extendidos, wp_users, gm_medico_meta,
+     * gm_sedes, gm_calendarios y gm_servicios.
      */
     public static function listarMarketplace(): void {
         try {
             $pdo = Database::conectar();
 
+            // 1. Obtener médicos desde gm_usuarios_extendidos (y complementar con wp_users si existe)
             $sql = "SELECT *
                     FROM gm_usuarios_extendidos
                     WHERE LOWER(TRIM(rol_medico)) IN ('medico', 'gm_medico')
-                    ORDER BY nombre ASC, apellido ASC";
+                    ORDER BY id ASC";
             $medicos = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
 
+            $stmtWpUser = null;
+            try {
+                $stmtWpUser = $pdo->prepare("SELECT ID, user_email, display_name FROM wp_users WHERE ID = :uid LIMIT 1");
+            } catch (Exception $e) {}
+
             $resultado = [];
+            $idsProcesados = [];
+
             foreach ($medicos as $med) {
                 $uid = (int)($med['user_id'] ?? 0);
                 if ($uid <= 0) {
                     $uid = (int)($med['id'] ?? 0);
                 }
-                if ($uid <= 0) {
+                if ($uid <= 0 || isset($idsProcesados[$uid])) {
                     continue;
                 }
+                $idsProcesados[$uid] = true;
+
+                // Leer metadatos enriquecidos desde gm_medico_meta
+                $meta = self::obtenerMetaMedico($pdo, $uid);
+
+                // Nombre y apellido reales (gm_usuarios_extendidos -> gm_medico_meta -> wp_users)
+                $nombre    = trim((string)($med['nombre'] ?? $meta['nombre'] ?? $meta['first_name'] ?? ''));
+                $segNombre = trim((string)($med['segundo_nombre'] ?? $meta['segundo_nombre'] ?? ''));
+                $apellido  = trim((string)($med['apellido'] ?? $meta['apellido'] ?? $meta['last_name'] ?? ''));
+                $segApell  = trim((string)($med['segundo_apellido'] ?? $meta['segundo_apellido'] ?? ''));
+                $email     = trim((string)($med['email'] ?? $meta['email'] ?? ''));
+
+                if (($nombre === '' && $apellido === '') || $email === '') {
+                    if ($stmtWpUser !== null) {
+                        try {
+                            $stmtWpUser->execute([':uid' => $uid]);
+                            $wpRow = $stmtWpUser->fetch(PDO::FETCH_ASSOC);
+                            if ($wpRow) {
+                                if ($email === '') {
+                                    $email = trim((string)($wpRow['user_email'] ?? ''));
+                                }
+                                if ($nombre === '' && $apellido === '') {
+                                    $disp = trim((string)($wpRow['display_name'] ?? ''));
+                                    if ($disp !== '') {
+                                        $partesNom = preg_split('/\s+/', $disp, 2);
+                                        $nombre   = $partesNom[0] ?? '';
+                                        $apellido = $partesNom[1] ?? '';
+                                    }
+                                }
+                            }
+                        } catch (Exception $e) {}
+                    }
+                }
+
+                // Evitar confundir la columna 'estado' de estatus ('activo'/'inactivo') con el estado geográfico
+                $estadoColRaw = trim((string)($med['estado'] ?? ''));
+                $esEstatusCuenta = in_array(strtolower($estadoColRaw), ['activo', 'inactivo', 'pendiente', 'suspendido', '1', '0'], true);
+
+                $paisBase   = trim((string)($meta['pais'] ?? $meta['pais_fiscal'] ?? $med['pais'] ?? 'Venezuela'));
+                if ($paisBase === '') {
+                    $paisBase = 'Venezuela';
+                }
+                $estadoBase = trim((string)($meta['estado'] ?? $meta['estado_ubicacion'] ?? $meta['estado_fiscal'] ?? (!$esEstatusCuenta ? $estadoColRaw : '')));
+                $ciudadBase = trim((string)($meta['ciudad'] ?? $meta['ciudad_ubicacion'] ?? $med['ciudad'] ?? ''));
+                $dirBase    = trim((string)($meta['direccion_detalle'] ?? $meta['direccion'] ?? $meta['direccion_fiscal'] ?? $med['direccion_detalle'] ?? ''));
 
                 $sedes = [];
-                $paisBase   = trim((string)($med['pais'] ?? ''));
-                $estadoBase = trim((string)($med['estado'] ?? ''));
-                $dirBase    = trim((string)($med['direccion_detalle'] ?? ''));
 
-                try {
-                    $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id = :mid");
-                    $stmtSedes->execute([':mid' => $uid]);
-                    $rowsSedes = $stmtSedes->fetchAll(PDO::FETCH_ASSOC);
-                    foreach ($rowsSedes as $rs) {
-                        $sedes[] = [
-                            'id'        => (int)($rs['id'] ?? 0),
-                            'nombre'    => trim((string)($rs['nombre'] ?? $rs['nombre_sede'] ?? 'Sede')),
-                            'pais'      => trim((string)($rs['pais'] ?? $paisBase)),
-                            'estado'    => trim((string)($rs['estado'] ?? $rs['ciudad'] ?? $estadoBase)),
-                            'direccion' => trim((string)($rs['direccion'] ?? $rs['direccion_detalle'] ?? $dirBase)),
-                        ];
+                // Fuente A: gm_medico_meta -> sedes_multiples (donde el médico guarda sus sedes + lat/lng en Ajustes)
+                if (!empty($meta['sedes_multiples'])) {
+                    $parsedMetaSedes = is_string($meta['sedes_multiples'])
+                        ? json_decode($meta['sedes_multiples'], true)
+                        : $meta['sedes_multiples'];
+
+                    if (is_array($parsedMetaSedes)) {
+                        foreach ($parsedMetaSedes as $idx => $sItem) {
+                            if (is_array($sItem)) {
+                                $sedes[] = [
+                                    'id'        => (int)($sItem['id'] ?? ($idx + 1)),
+                                    'nombre'    => trim((string)($sItem['nombre'] ?? $sItem['nombre_sede'] ?? ('Sede ' . ($idx + 1)))),
+                                    'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                    'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
+                                    'ciudad'    => trim((string)($sItem['ciudad'] ?? $sItem['ubicacion'] ?? $ciudadBase)),
+                                    'direccion' => trim((string)($sItem['direccion'] ?? $sItem['direccion_detalle'] ?? $dirBase)),
+                                    'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
+                                    'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
+                                ];
+                            } elseif (is_string($sItem) && trim($sItem) !== '') {
+                                $sedes[] = [
+                                    'id'        => $idx + 1,
+                                    'nombre'    => trim($sItem),
+                                    'pais'      => $paisBase,
+                                    'estado'    => $estadoBase,
+                                    'ciudad'    => $ciudadBase,
+                                    'direccion' => $dirBase,
+                                    'lat'       => null,
+                                    'lng'       => null,
+                                ];
+                            }
+                        }
                     }
-                } catch (Exception $e) {}
+                }
 
+                // Fuente B: Tabla dedicada gm_sedes
+                if (empty($sedes)) {
+                    try {
+                        $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id = :mid");
+                        $stmtSedes->execute([':mid' => $uid]);
+                        $rowsSedes = $stmtSedes->fetchAll(PDO::FETCH_ASSOC);
+                        foreach ($rowsSedes as $rs) {
+                            $sedes[] = [
+                                'id'        => (int)($rs['id'] ?? 0),
+                                'nombre'    => trim((string)($rs['nombre'] ?? $rs['nombre_sede'] ?? 'Sede')),
+                                'pais'      => trim((string)($rs['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                'estado'    => trim((string)($rs['estado'] ?? $estadoBase)),
+                                'ciudad'    => trim((string)($rs['ciudad'] ?? $ciudadBase)),
+                                'direccion' => trim((string)($rs['direccion'] ?? $rs['direccion_detalle'] ?? $dirBase)),
+                                'lat'       => $rs['lat'] ?? $rs['latitud'] ?? null,
+                                'lng'       => $rs['lng'] ?? $rs['longitud'] ?? null,
+                            ];
+                        }
+                    } catch (Exception $e) {}
+                }
+
+                // Fuente C: gm_configuracion -> sedes_medico_{uid}
                 if (empty($sedes)) {
                     try {
                         $stmtCfg = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
@@ -65,9 +206,12 @@ class CitaMarketplaceService {
                                         $sedes[] = [
                                             'id'        => $idx + 1,
                                             'nombre'    => trim((string)($sItem['nombre'] ?? 'Sede ' . ($idx + 1))),
-                                            'pais'      => trim((string)($sItem['pais'] ?? $paisBase)),
+                                            'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
                                             'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
+                                            'ciudad'    => trim((string)($sItem['ciudad'] ?? $ciudadBase)),
                                             'direccion' => trim((string)($sItem['direccion'] ?? $dirBase)),
+                                            'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
+                                            'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
                                         ];
                                     } elseif (is_string($sItem) && trim($sItem) !== '') {
                                         $sedes[] = [
@@ -75,7 +219,10 @@ class CitaMarketplaceService {
                                             'nombre'    => trim($sItem),
                                             'pais'      => $paisBase,
                                             'estado'    => $estadoBase,
+                                            'ciudad'    => $ciudadBase,
                                             'direccion' => $dirBase,
+                                            'lat'       => null,
+                                            'lng'       => null,
                                         ];
                                     }
                                 }
@@ -84,6 +231,7 @@ class CitaMarketplaceService {
                     } catch (Exception $e) {}
                 }
 
+                // Calendario principal y respaldo de sedes desde dias_config
                 $calendarioId = 0;
                 try {
                     $stmtCal = $pdo->prepare("SELECT id, nombre_calendario, dias_config FROM gm_calendarios WHERE medico_id = :mid ORDER BY id ASC");
@@ -106,7 +254,10 @@ class CitaMarketplaceService {
                                                     'nombre'    => $nomSede,
                                                     'pais'      => $paisBase,
                                                     'estado'    => $estadoBase,
+                                                    'ciudad'    => $ciudadBase,
                                                     'direccion' => $dirBase,
+                                                    'lat'       => null,
+                                                    'lng'       => null,
                                                 ];
                                             }
                                         }
@@ -117,16 +268,20 @@ class CitaMarketplaceService {
                     }
                 } catch (Exception $e) {}
 
-                if (empty($sedes) && ($paisBase !== '' || $estadoBase !== '' || $dirBase !== '')) {
+                if (empty($sedes)) {
                     $sedes[] = [
                         'id'        => 0,
                         'nombre'    => 'Consultorio Principal',
                         'pais'      => $paisBase,
                         'estado'    => $estadoBase,
+                        'ciudad'    => $ciudadBase,
                         'direccion' => $dirBase,
+                        'lat'       => $meta['lat'] ?? $meta['latitud'] ?? $med['lat'] ?? null,
+                        'lng'       => $meta['lng'] ?? $meta['longitud'] ?? $med['lng'] ?? null,
                     ];
                 }
 
+                // Servicios y combos activos
                 $stmtServ = $pdo->prepare("
                     SELECT *
                     FROM gm_servicios
@@ -137,43 +292,66 @@ class CitaMarketplaceService {
                 $stmtServ->execute([':mid' => $uid]);
                 $servicios = $stmtServ->fetchAll(PDO::FETCH_ASSOC);
 
-                $avatar = trim((string)($med['avatar_url'] ?? $med['avatar'] ?? ''));
-                if ($avatar === '') {
+                // Avatar real (gm_medico_meta -> gm_usuarios_extendidos -> gm_configuracion)
+                $avatarRaw = trim((string)(
+                    $meta['avatar_url']
+                    ?? $meta['avatar']
+                    ?? $med['avatar_url']
+                    ?? $med['avatar']
+                    ?? ''
+                ));
+                if ($avatarRaw === '') {
                     try {
                         $stmtMeta = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
                         $stmtMeta->execute([':k' => 'avatar_medico_' . $uid]);
-                        $avatar = trim((string)($stmtMeta->fetchColumn() ?: ''));
+                        $avatarRaw = trim((string)($stmtMeta->fetchColumn() ?: ''));
                     } catch (Exception $e) {}
                 }
+                $avatarUrl = self::normalizarUrlAvatar($avatarRaw);
 
-                $redesRaw = $med['redes_sociales'] ?? '';
+                $redesRaw = $meta['redes_sociales'] ?? $med['redes_sociales'] ?? '';
                 $redesDecoded = is_string($redesRaw) ? json_decode($redesRaw, true) : $redesRaw;
+
+                $especialidad = trim((string)($meta['especialidad'] ?? $med['especialidad'] ?? ''));
+                if ($especialidad === '') {
+                    $especialidad = 'Especialista Médico';
+                }
 
                 $resultado[] = [
                     'id'                => (int)($med['id'] ?? $uid),
                     'user_id'           => $uid,
+                    'medico_id'         => $uid,
                     'calendario_id'     => $calendarioId,
-                    'nombre'            => trim((string)($med['nombre'] ?? '')),
-                    'segundo_nombre'    => trim((string)($med['segundo_nombre'] ?? '')),
-                    'apellido'          => trim((string)($med['apellido'] ?? '')),
-                    'segundo_apellido'  => trim((string)($med['segundo_apellido'] ?? '')),
-                    'sexo'              => trim((string)($med['sexo'] ?? '')),
-                    'especialidad'      => trim((string)($med['especialidad'] ?? 'Especialista Médico')),
-                    'universidad'       => trim((string)($med['universidad'] ?? '')),
-                    'tagline'           => trim((string)($med['tagline'] ?? '')),
-                    'mpps'              => trim((string)($med['mpps'] ?? '')),
-                    'cmm'               => trim((string)($med['cmm'] ?? '')),
+                    'nombre'            => $nombre,
+                    'segundo_nombre'    => $segNombre,
+                    'apellido'          => $apellido,
+                    'segundo_apellido'  => $segApell,
+                    'sexo'              => trim((string)($meta['sexo'] ?? $med['sexo'] ?? '')),
+                    'especialidad'      => $especialidad,
+                    'universidad'       => trim((string)($meta['universidad'] ?? $med['universidad'] ?? '')),
+                    'tagline'           => trim((string)($meta['tagline'] ?? $meta['bio'] ?? $med['tagline'] ?? '')),
+                    'bio'               => trim((string)($meta['bio'] ?? $meta['tagline'] ?? $med['tagline'] ?? '')),
+                    'mpps'              => trim((string)($meta['mpps'] ?? $med['mpps'] ?? '')),
+                    'cmm'               => trim((string)($meta['cmm'] ?? $med['cmm'] ?? '')),
                     'redes_sociales'    => is_array($redesDecoded) ? $redesDecoded : [],
-                    'whatsapp'          => trim((string)($med['whatsapp'] ?? '')),
-                    'email'             => trim((string)($med['email'] ?? '')),
+                    'whatsapp'          => trim((string)($meta['whatsapp'] ?? $med['whatsapp'] ?? '')),
+                    'email'             => $email,
                     'pais'              => $paisBase,
                     'estado'            => $estadoBase,
+                    'ciudad'            => $ciudadBase,
                     'direccion_detalle' => $dirBase,
-                    'avatar_url'        => $avatar,
+                    'avatar_url'        => $avatarUrl,
                     'sedes'             => $sedes,
                     'servicios'         => $servicios,
                 ];
             }
+
+            // Ordenar alfabéticamente por nombre real
+            usort($resultado, static function (array $a, array $b): int {
+                $na = trim(($a['nombre'] ?? '') . ' ' . ($a['apellido'] ?? ''));
+                $nb = trim(($b['nombre'] ?? '') . ' ' . ($b['apellido'] ?? ''));
+                return strcasecmp($na, $nb);
+            });
 
             echo json_encode([
                 "status"  => "success",
