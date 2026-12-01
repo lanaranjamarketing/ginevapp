@@ -239,7 +239,8 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/master/ubicaciones/estado",
             "DELETE /api/master/ubicaciones",
             "POST /api/master/ubicaciones/precargar-venezuela",
-            "POST /api/master/ajustes-operativos"
+            "POST /api/master/ajustes-operativos",
+            "POST /api/master/identidad/icono"
         ]
     ], JSON_UNESCAPED_UNICODE);
 
@@ -604,6 +605,9 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/master/ajustes-operativos' && $method === 'POST') {
     MasterAdminController::guardarAjustesOperativos($input);
+
+} elseif ($uri === '/api/master/identidad/icono' && $method === 'POST') {
+    MasterAdminController::subirIconoPlataforma();
 
 } else {
     http_response_code(404);

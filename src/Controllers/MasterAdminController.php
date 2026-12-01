@@ -12,7 +12,7 @@ class MasterAdminController
      */
     private static function validarMasterAdmin(PDO $pdo, array $input = []): int
     {
-        $masterId = (int)($_GET['master_id'] ?? $_GET['user_id'] ?? $input['master_id'] ?? $input['user_id'] ?? 0);
+        $masterId = (int)($_GET['master_id'] ?? $_GET['user_id'] ?? $_POST['master_id'] ?? $_POST['user_id'] ?? $input['master_id'] ?? $input['user_id'] ?? 0);
 
         if ($masterId <= 0) {
             http_response_code(401);
@@ -1258,6 +1258,88 @@ class MasterAdminController
             'status'       => 'success',
             'mensaje'      => "Ajustes operativos guardados ($actualizados parámetros).",
             'actualizados' => $actualizados,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function subirIconoPlataforma(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+
+        if (empty($_FILES['icono']) || !is_uploaded_file($_FILES['icono']['tmp_name'])) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'No se recibió ningún archivo de ícono.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $archivo = $_FILES['icono'];
+        if ((int)$archivo['error'] !== UPLOAD_ERR_OK) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Error al cargar el archivo en el servidor.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        if ((int)$archivo['size'] > 4 * 1024 * 1024) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'El ícono no debe superar los 4 MB.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $mime = $finfo ? finfo_file($finfo, $archivo['tmp_name']) : '';
+        if ($finfo) {
+            finfo_close($finfo);
+        }
+
+        $extensionesPermitidas = [
+            'image/png'  => 'png',
+            'image/jpeg' => 'jpg',
+            'image/webp' => 'webp',
+        ];
+
+        if (!isset($extensionesPermitidas[$mime])) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Formato no permitido. Usa PNG, JPG o WEBP.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $ext = $extensionesPermitidas[$mime];
+        $baseDir = dirname(__DIR__, 2) . '/public/uploads/identidad';
+        if (!is_dir($baseDir) && !mkdir($baseDir, 0775, true) && !is_dir($baseDir)) {
+            http_response_code(500);
+            echo json_encode(['status' => 'error', 'mensaje' => 'No se pudo crear el directorio de identidad.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        foreach (glob($baseDir . '/plataforma_icono.*') ?: [] as $viejo) {
+            @unlink($viejo);
+        }
+
+        $nombreArchivo = 'plataforma_icono.' . $ext;
+        $destinoRuta = $baseDir . '/' . $nombreArchivo;
+        if (!move_uploaded_file($archivo['tmp_name'], $destinoRuta)) {
+            http_response_code(500);
+            echo json_encode(['status' => 'error', 'mensaje' => 'No se pudo guardar el ícono en el servidor.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $esHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') === '443');
+        $esquema = $esHttps ? 'https' : 'http';
+        $host = $_SERVER['HTTP_HOST'] ?? 'api.ginevapp.com';
+        $iconoUrl = $esquema . '://' . $host . '/uploads/identidad/' . $nombreArchivo;
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_configuracion (clave, valor)
+            VALUES ('plataforma_icono_url', :valor)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor)
+        ");
+        $stmt->execute([':valor' => $iconoUrl]);
+
+        echo json_encode([
+            'status'               => 'success',
+            'mensaje'              => 'Ícono de la plataforma actualizado correctamente.',
+            'icono_url'            => $iconoUrl,
+            'plataforma_icono_url' => $iconoUrl,
         ], JSON_UNESCAPED_UNICODE);
     }
 }
