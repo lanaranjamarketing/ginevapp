@@ -41,6 +41,25 @@ class CitaController {
 
             $whereSql = !empty($where) ? ('WHERE ' . implode(' AND ', $where)) : '';
 
+            // Detectar columnas reales de gm_estatus_cita para evitar Unknown column 'e.color'
+            $joinEstatus   = "";
+            $selectEstatus = ", c.estado_cita AS estado_nombre, '#C2186B' AS estado_color";
+            try {
+                $colsEstatus = $pdo->query("SHOW COLUMNS FROM gm_estatus_cita")->fetchAll(PDO::FETCH_COLUMN);
+                if (!empty($colsEstatus) && in_array('slug', $colsEstatus, true)) {
+                    $colNombre = in_array('nombre', $colsEstatus, true) ? 'e.nombre' : 'c.estado_cita';
+                    if (in_array('color', $colsEstatus, true)) {
+                        $colColor = 'e.color';
+                    } elseif (in_array('color_hex', $colsEstatus, true)) {
+                        $colColor = 'e.color_hex';
+                    } else {
+                        $colColor = "'#C2186B'";
+                    }
+                    $selectEstatus = ", COALESCE($colNombre, c.estado_cita) AS estado_nombre, COALESCE($colColor, '#C2186B') AS estado_color";
+                    $joinEstatus   = "LEFT JOIN gm_estatus_cita e ON e.slug COLLATE utf8mb4_unicode_ci = c.estado_cita COLLATE utf8mb4_unicode_ci";
+                }
+            } catch (Exception $e) {}
+
             $sql = "SELECT c.*,
                            p.nombre AS paciente_nombre,
                            p.segundo_nombre AS paciente_segundo_nombre,
@@ -57,13 +76,12 @@ class CitaController {
                            m.apellido AS medico_apellido,
                            m.segundo_apellido AS medico_segundo_apellido,
                            m.sexo AS medico_sexo,
-                           COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad,
-                           e.nombre AS estado_nombre,
-                           e.color AS estado_color
+                           COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad
+                           $selectEstatus
                     FROM gm_citas c
                     LEFT JOIN gm_usuarios_extendidos p ON p.user_id = c.paciente_id
                     LEFT JOIN gm_usuarios_extendidos m ON m.user_id = c.medico_id
-                    LEFT JOIN gm_estatus_cita e ON e.slug COLLATE utf8mb4_unicode_ci = c.estado_cita COLLATE utf8mb4_unicode_ci
+                    $joinEstatus
                     $whereSql
                     ORDER BY
                         CASE c.estado_cita COLLATE utf8mb4_unicode_ci
@@ -111,15 +129,15 @@ class CitaController {
                 $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
             }
 
-            $medicoId     = (int)($input['medico_id'] ?? 0);
-            $pacienteId   = (int)($input['paciente_id'] ?? 0);
-            $calendarioId = (int)($input['calendario_id'] ?? 0);
-            $fechaCita    = trim((string)($input['fecha_cita'] ?? $input['fecha'] ?? ''));
-            $horaCita     = trim((string)($input['hora_cita'] ?? $input['hora'] ?? '08:00:00'));
-            $sede         = trim((string)($input['sede'] ?? 'Consultorio Principal'));
+            $medicoId      = (int)($input['medico_id'] ?? 0);
+            $pacienteId    = (int)($input['paciente_id'] ?? 0);
+            $calendarioId  = (int)($input['calendario_id'] ?? 0);
+            $fechaCita     = trim((string)($input['fecha_cita'] ?? $input['fecha'] ?? ''));
+            $horaCita      = trim((string)($input['hora_cita'] ?? $input['hora'] ?? '08:00:00'));
+            $sede          = trim((string)($input['sede'] ?? 'Consultorio Principal'));
             $procedimiento = trim((string)($input['procedimiento'] ?? $input['motivo'] ?? 'Consulta Médica'));
-            $notas        = trim((string)($input['notas'] ?? ''));
-            $estadoCita   = trim((string)($input['estado_cita'] ?? $input['estado'] ?? 'reservada'));
+            $notas         = trim((string)($input['notas'] ?? ''));
+            $estadoCita    = trim((string)($input['estado_cita'] ?? $input['estado'] ?? 'reservada'));
 
             if ($medicoId <= 0 || $pacienteId <= 0 || $fechaCita === '') {
                 http_response_code(400);
