@@ -107,6 +107,16 @@ class AjustesMedicoController {
             $stmtEsp = $pdo->query("SELECT id, nombre, slug FROM gm_especialidades ORDER BY nombre ASC");
             $especialidades = $stmtEsp ? $stmtEsp->fetchAll(PDO::FETCH_ASSOC) : [];
 
+            $ubicacionesPermitidas = [];
+            try {
+                $stmtUbi = $pdo->query("SELECT id, pais, codigo_pais, bandera, estado, ciudad, activo FROM gm_ubicaciones_permitidas WHERE activo = 1 ORDER BY pais ASC, estado ASC, ciudad ASC");
+                if ($stmtUbi) {
+                    $ubicacionesPermitidas = $stmtUbi->fetchAll(PDO::FETCH_ASSOC);
+                }
+            } catch (Exception $e) {
+                $ubicacionesPermitidas = [];
+            }
+
             $metas = self::obtenerMeta($pdo, $todosIds);
 
             $redesFuente = $perfilBase['redes_sociales'] ?? ($metas['redes_sociales_lista'] ?? '[]');
@@ -128,11 +138,19 @@ class AjustesMedicoController {
             if (is_array($sedesRaw)) {
                 foreach ($sedesRaw as $s) {
                     if (is_string($s) && trim($s) !== '') {
-                        $sedes[] = ['pais' => 'Venezuela', 'estado' => '', 'direccion' => $s, 'lat' => '', 'lng' => ''];
+                        $sedes[] = [
+                            'pais'      => 'Venezuela',
+                            'estado'    => '',
+                            'ciudad'    => '',
+                            'direccion' => $s,
+                            'lat'       => '',
+                            'lng'       => '',
+                        ];
                     } elseif (is_array($s) && !empty($s['direccion'])) {
                         $sedes[] = [
                             'pais'      => $s['pais'] ?? 'Venezuela',
                             'estado'    => $s['estado'] ?? '',
+                            'ciudad'    => $s['ciudad'] ?? '',
                             'direccion' => $s['direccion'] ?? '',
                             'lat'       => $s['lat'] ?? '',
                             'lng'       => $s['lng'] ?? '',
@@ -220,11 +238,12 @@ class AjustesMedicoController {
             echo json_encode([
                 "status" => "success",
                 "data"   => [
-                    "perfil"         => $perfilCompleto,
-                    "especialidades" => $especialidades,
-                    "calendarios"    => $calendarios,
-                    "asistentes"     => $asistentes,
-                    "metodos_cobro"  => $metodosCobro
+                    "perfil"                 => $perfilCompleto,
+                    "especialidades"         => $especialidades,
+                    "ubicaciones_permitidas" => $ubicacionesPermitidas,
+                    "calendarios"            => $calendarios,
+                    "asistentes"             => $asistentes,
+                    "metodos_cobro"          => $metodosCobro
                 ]
             ], JSON_UNESCAPED_UNICODE);
 
@@ -435,6 +454,12 @@ class AjustesMedicoController {
                     $msg = "Perfil público y presencia digital actualizados.";
                     break;
 
+                case 'biolink':
+                    $slug = trim($input['biolink_slug'] ?? $input['slug'] ?? '');
+                    self::guardarMeta($pdo, $medicoId, 'biolink_slug', $slug);
+                    $msg = "BioLink actualizado correctamente.";
+                    break;
+
                 case 'personales':
                     $nombre    = trim($input['nombre'] ?? '');
                     $segNombre = trim($input['segundo_nombre'] ?? '');
@@ -555,6 +580,7 @@ class AjustesMedicoController {
                                 $sedesLimpias[] = [
                                     'pais'      => trim($s['pais'] ?? 'Venezuela'),
                                     'estado'    => trim($s['estado'] ?? ''),
+                                    'ciudad'    => trim($s['ciudad'] ?? ''),
                                     'direccion' => trim($s['direccion'] ?? ''),
                                     'lat'       => trim($s['lat'] ?? ''),
                                     'lng'       => trim($s['lng'] ?? ''),
