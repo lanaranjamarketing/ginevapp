@@ -62,19 +62,19 @@ require_once __DIR__ . '/../src/Controllers/PacienteController.php';
 require_once __DIR__ . '/../src/Controllers/PacientePerfilController.php';
 require_once __DIR__ . '/../src/Controllers/AuthController.php';
 require_once __DIR__ . '/../src/Controllers/CalendarioController.php';
+require_once __DIR__ . '/../src/Controllers/FinanzaServicioController.php';
+if (file_exists(__DIR__ . '/../src/Controllers/CuentasPorCobrarController.php')) {
+    require_once __DIR__ . '/../src/Controllers/CuentasPorCobrarController.php';
+}
 if (file_exists(__DIR__ . '/../src/Controllers/CitaColaCheckInService.php')) {
     require_once __DIR__ . '/../src/Controllers/CitaColaCheckInService.php';
 }
 if (file_exists(__DIR__ . '/../src/Controllers/CitaFinanciamientoService.php')) {
     require_once __DIR__ . '/../src/Controllers/CitaFinanciamientoService.php';
 }
-if (file_exists(__DIR__ . '/../src/Controllers/CitaMarketplaceService.php')) {
-    require_once __DIR__ . '/../src/Controllers/CitaMarketplaceService.php';
-}
 require_once __DIR__ . '/../src/Controllers/CitaController.php';
 require_once __DIR__ . '/../src/Controllers/HistoriaController.php';
 require_once __DIR__ . '/../src/Controllers/ArchivoController.php';
-require_once __DIR__ . '/../src/Controllers/FinanzaServicioController.php';
 if (file_exists(__DIR__ . '/../src/Controllers/PresupuestoController.php')) {
     require_once __DIR__ . '/../src/Controllers/PresupuestoController.php';
 }
@@ -90,7 +90,6 @@ use App\Controllers\PacienteController;
 use App\Controllers\PacientePerfilController;
 use App\Controllers\AuthController;
 use App\Controllers\CalendarioController;
-use App\Controllers\CitaColaCheckInService;
 use App\Controllers\CitaController;
 use App\Controllers\HistoriaController;
 use App\Controllers\ArchivoController;
@@ -290,7 +289,7 @@ if ($uri === '/' || $uri === '/api') {
     RegistroMedicoPublicoController::completarRegistroMedico($input);
 
 } elseif (($uri === '/api/marketplace/medicos' || $uri === '/api/publico/medicos') && $method === 'GET') {
-    CitaColaCheckInService::listarMarketplace();
+    CitaController::listarMarketplace();
 
 } elseif ($uri === '/api/pacientes' && $method === 'GET') {
     if (method_exists(PacienteController::class, 'listarPacientes')) {

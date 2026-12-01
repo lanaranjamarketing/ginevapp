@@ -9,214 +9,88 @@ use Throwable;
 class CitaController {
 
     /**
-     * Asegura que existan las columnas y tablas necesarias delegando en los servicios especializados.
+     * GET /api/citas
+     * Lista las citas médicas con datos del paciente, médico, servicios,
+     * estado de financiamiento y tiempos de atención.
      */
-    private static function asegurarEsquemaCola(PDO $pdo): void {
-        CitaColaCheckInService::asegurarEsquemaCola($pdo);
-        CitaFinanciamientoService::asegurarEsquemaFinanciamiento($pdo);
-    }
-
-    /**
-     * GET /api/citas?medico_id=X&paciente_id=Y&fecha=YYYY-MM-DD
-     */
-    public static function listar() {
+    public static function listar(): void {
         try {
             $pdo = Database::conectar();
-            self::asegurarEsquemaCola($pdo);
+            CitaColaCheckInService::asegurarEsquemaCola($pdo);
+            CitaFinanciamientoService::asegurarEsquemaFinanciamiento($pdo);
 
-            $condiciones = ["c.estado_cita COLLATE utf8mb4_unicode_ci != 'cancelada' COLLATE utf8mb4_unicode_ci"];
+            $medicoId   = isset($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
+            $pacienteId = isset($_GET['paciente_id']) ? (int)$_GET['paciente_id'] : 0;
+            $fecha      = trim((string)($_GET['fecha'] ?? ''));
+
+            $where  = [];
             $params = [];
 
-            if (!empty($_GET['incluir_canceladas']) && $_GET['incluir_canceladas'] === '1') {
-                $condiciones = ["1=1"];
+            if ($medicoId > 0) {
+                $where[] = "c.medico_id = :mid";
+                $params[':mid'] = $medicoId;
+            }
+            if ($pacienteId > 0) {
+                $where[] = "c.paciente_id = :pid";
+                $params[':pid'] = $pacienteId;
+            }
+            if ($fecha !== '') {
+                $where[] = "c.fecha_cita = :fecha";
+                $params[':fecha'] = $fecha;
             }
 
-            if (!empty($_GET['medico_id'])) {
-                $condiciones[] = "c.medico_id = :med";
-                $params[':med'] = (int)$_GET['medico_id'];
-            }
+            $whereSql = !empty($where) ? ('WHERE ' . implode(' AND ', $where)) : '';
 
-            if (!empty($_GET['paciente_id'])) {
-                $condiciones[] = "c.paciente_id = :pac";
-                $params[':pac'] = (int)$_GET['paciente_id'];
-            }
-
-            if (!empty($_GET['fecha'])) {
-                $condiciones[] = "c.fecha_cita = :fecha";
-                $params[':fecha'] = trim($_GET['fecha']);
-            }
-
-            $whereSql = implode(" AND ", $condiciones);
-
-            $sql = "SELECT 
-                        c.*,
-                        CONCAT(p.nombre, ' ', p.apellido) AS paciente_nombre,
-                        p.cedula AS paciente_cedula,
-                        p.whatsapp AS paciente_whatsapp,
-                        CONCAT(m.nombre, ' ', m.apellido) AS medico_nombre,
-                        m.especialidad AS medico_especialidad,
-                        ec.nombre AS estado_nombre,
-                        ec.color_hex AS estado_color,
-                        COALESCE(ta.duracion_segundos, 0) AS duracion_segundos
+            $sql = "SELECT c.*,
+                           p.nombre AS paciente_nombre,
+                           p.segundo_nombre AS paciente_segundo_nombre,
+                           p.apellido AS paciente_apellido,
+                           p.segundo_apellido AS paciente_segundo_apellido,
+                           p.cedula AS paciente_cedula,
+                           p.tipo_identificacion AS paciente_tipo_id,
+                           p.whatsapp AS paciente_whatsapp,
+                           p.email AS paciente_email,
+                           p.sexo AS paciente_sexo,
+                           p.fecha_nacimiento AS paciente_fecha_nacimiento,
+                           m.nombre AS medico_nombre,
+                           m.segundo_nombre AS medico_segundo_nombre,
+                           m.apellido AS medico_apellido,
+                           m.segundo_apellido AS medico_segundo_apellido,
+                           m.sexo AS medico_sexo,
+                           COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad,
+                           e.nombre AS estado_nombre,
+                           e.color AS estado_color
                     FROM gm_citas c
-                    LEFT JOIN gm_usuarios_extendidos p ON c.paciente_id = p.user_id
-                    LEFT JOIN gm_usuarios_extendidos m ON c.medico_id = m.user_id
-                    LEFT JOIN gm_estatus_cita ec ON c.estado_cita COLLATE utf8mb4_unicode_ci = ec.slug COLLATE utf8mb4_unicode_ci
-                    LEFT JOIN (
-                        SELECT cita_id, MAX(tiempo) AS duracion_segundos
-                        FROM gm_tiempo_atencion
-                        WHERE estado = 'completado' AND tiempo > 0
-                        GROUP BY cita_id
-                    ) ta ON ta.cita_id = c.id
-                    WHERE $whereSql
-                    ORDER BY 
-                        c.fecha_cita ASC,
-                        CASE 
-                            WHEN c.estado_cita COLLATE utf8mb4_unicode_ci = 'en_consulta' THEN 1
-                            WHEN c.estado_cita COLLATE utf8mb4_unicode_ci = 'en_espera' THEN 2
-                            ELSE 3
+                    LEFT JOIN gm_usuarios_extendidos p ON p.user_id = c.paciente_id
+                    LEFT JOIN gm_usuarios_extendidos m ON m.user_id = c.medico_id
+                    LEFT JOIN gm_estatus_cita e ON e.slug COLLATE utf8mb4_unicode_ci = c.estado_cita COLLATE utf8mb4_unicode_ci
+                    $whereSql
+                    ORDER BY
+                        CASE c.estado_cita COLLATE utf8mb4_unicode_ci
+                            WHEN 'en_consulta' THEN 1
+                            WHEN 'en_espera'   THEN 2
+                            WHEN 'confirmada'  THEN 3
+                            WHEN 'reservada'   THEN 4
+                            ELSE 5
                         END ASC,
                         CASE WHEN c.numero_llegada > 0 THEN c.numero_llegada ELSE 999999 END ASC,
+                        c.fecha_cita DESC,
                         c.hora_cita ASC,
-                        c.id ASC";
+                        c.id DESC";
 
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
             $citas = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-            $updMonto = $pdo->prepare("UPDATE gm_citas SET total_usd = :total WHERE id = :id");
-            $cachePromedios = [];
-            $cacheRestanteConsulta = [];
-
-            $stmtColaEnConsulta = $pdo->prepare("
-                SELECT COUNT(*) FROM gm_citas 
-                WHERE medico_id = :med AND fecha_cita = :fecha 
-                  AND estado_cita COLLATE utf8mb4_unicode_ci = 'en_consulta'
-            ");
-            $stmtColaEsperaDelante = $pdo->prepare("
-                SELECT COUNT(*) FROM gm_citas 
-                WHERE medico_id = :med AND fecha_cita = :fecha 
-                  AND estado_cita COLLATE utf8mb4_unicode_ci = 'en_espera'
-                  AND id != :id
-                  AND (
-                      (:turno1 > 0 AND numero_llegada > 0 AND numero_llegada < :turno2)
-                      OR (:turno3 <= 0)
-                  )
-            ");
-
-            $stmtCuotasCita = null;
-            try {
-                $stmtCuotasCita = $pdo->prepare("
-                    SELECT q.id, q.numero_cuota, q.total_cuotas, q.fecha_vencimiento, q.monto_usd, q.monto_pagado_usd, q.estado
-                    FROM gm_cuentas_por_cobrar_cuotas q
-                    INNER JOIN gm_cuentas_por_cobrar cxc ON q.cuenta_id = cxc.id
-                    WHERE cxc.cita_id = :cid
-                    ORDER BY q.numero_cuota ASC
-                ");
-            } catch (Throwable $_) {}
-
             foreach ($citas as &$cita) {
-                $medId = (int)$cita['medico_id'];
-                $fechaCita = (string)$cita['fecha_cita'];
-
-                $resServicios = CitaFinanciamientoService::resolverServiciosCita(
-                    $pdo,
-                    $medId,
-                    (string)($cita['procedimiento'] ?? '')
-                );
-
-                $montoGuardado = isset($cita['total_usd']) ? (float)$cita['total_usd'] : 0.00;
-                if ($montoGuardado <= 0 && $resServicios['total'] > 0) {
-                    $montoGuardado = $resServicios['total'];
-                    $updMonto->execute([
-                        ':total' => $montoGuardado,
-                        ':id'    => (int)$cita['id']
-                    ]);
-                }
-
-                if (!isset($cachePromedios[$medId])) {
-                    $cachePromedios[$medId] = CitaColaCheckInService::obtenerPromedioAtencionMinutos($pdo, $medId);
-                }
-                $promMin = $cachePromedios[$medId];
-
-                $pacientesDelante = 0;
-                $tiempoEstimadoMin = 0;
-                $estadoLower = strtolower(trim((string)($cita['estado_cita'] ?? '')));
-
-                if (in_array($estadoLower, ['reservada', 'confirmada', 'en_espera'], true)) {
-                    $stmtColaEnConsulta->execute([':med' => $medId, ':fecha' => $fechaCita]);
-                    $enConsulta = (int)$stmtColaEnConsulta->fetchColumn();
-
-                    $turnoActual = (int)($cita['numero_llegada'] ?? 0);
-                    $stmtColaEsperaDelante->execute([
-                        ':med'    => $medId,
-                        ':fecha'  => $fechaCita,
-                        ':id'     => (int)$cita['id'],
-                        ':turno1' => $turnoActual,
-                        ':turno2' => $turnoActual,
-                        ':turno3' => $turnoActual,
-                    ]);
-                    $enEsperaDelante = (int)$stmtColaEsperaDelante->fetchColumn();
-
-                    $pacientesDelante = $enConsulta + $enEsperaDelante;
-
-                    $tiempoConsultaActualMin = 0.0;
-                    if ($enConsulta > 0) {
-                        $cacheKey = $medId . '_' . $fechaCita;
-                        if (!isset($cacheRestanteConsulta[$cacheKey])) {
-                            $cacheRestanteConsulta[$cacheKey] = CitaColaCheckInService::calcularTiempoRestanteConsultaActualMin(
-                                $pdo,
-                                $medId,
-                                $fechaCita,
-                                $promMin
-                            );
-                        }
-                        $tiempoConsultaActualMin = $cacheRestanteConsulta[$cacheKey];
-                    }
-
-                    $tiempoEstimadoMin = (int)round($tiempoConsultaActualMin + ($enEsperaDelante * $promMin));
-                }
-
-                $esFinanciada = ((int)($cita['es_financiado'] ?? 0) === 1)
-                    || ((float)($cita['monto_financiado_usd'] ?? 0) > 0.009)
-                    || ((int)($cita['cuotas_semanales'] ?? 0) > 0);
-
-                $cuotasDetalle = [];
-                if ($esFinanciada && $stmtCuotasCita !== null) {
-                    try {
-                        $stmtCuotasCita->execute([':cid' => (int)$cita['id']]);
-                        $cuotasDetalle = $stmtCuotasCita->fetchAll(PDO::FETCH_ASSOC) ?: [];
-                    } catch (Throwable $_) {}
-                }
-
-                $duracionSegundos              = (int)($cita['duracion_segundos'] ?? 0);
-                $montoFormateado               = number_format($montoGuardado, 2, '.', '');
-                $cita['servicios']             = $resServicios['servicios'];
-                $cita['total_usd']             = $montoFormateado;
-                $cita['monto_usd']             = $montoFormateado;
-                $cita['monto_total']           = $montoFormateado;
-                $cita['monto_contado_usd']     = number_format((float)($cita['monto_contado_usd'] ?? $montoGuardado), 2, '.', '');
-                $cita['monto_financiado_usd']  = number_format((float)($cita['monto_financiado_usd'] ?? 0), 2, '.', '');
-                $cita['cuotas_semanales']      = (int)($cita['cuotas_semanales'] ?? 0);
-                $cita['es_financiado']         = $esFinanciada ? 1 : 0;
-                $cita['es_financiada']         = $esFinanciada ? 1 : 0;
-                $cita['tiene_financiamiento']  = $esFinanciada;
-                $cita['cuotas']                = $cuotasDetalle;
-                $cita['permite_cancelar']      = !$esFinanciada;
-                $cita['permite_reprogramar']   = true;
-                $cita['numero_llegada']        = (int)($cita['numero_llegada'] ?? 0);
-                $cita['tipo_cita']             = trim((string)($cita['tipo_cita'] ?? 'Hora Programada'));
-                $cita['promedio_atencion_min'] = (int)round($promMin);
-                $cita['pacientes_delante']     = $pacientesDelante;
-                $cita['tiempo_estimado_min']   = $tiempoEstimadoMin;
-                $cita['duracion_segundos']     = $duracionSegundos;
-                $cita['duracion_formateada']   = CitaColaCheckInService::formatearDuracionSegundos($duracionSegundos);
+                $cita['tiene_financiamiento'] = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $cita);
             }
             unset($cita);
 
             echo json_encode([
                 "status" => "success",
                 "total"  => count($citas),
+                "citas"  => $citas,
                 "data"   => $citas
             ], JSON_UNESCAPED_UNICODE);
 
@@ -228,82 +102,66 @@ class CitaController {
 
     /**
      * POST /api/citas
+     * Agenda una nueva cita, detecta si el día es Orden de Llegada o Hora Programada,
+     * calcula montos de servicios y registra financiamiento con cuotas si corresponde.
      */
-    public static function crear($input) {
-        $pdo = null;
+    public static function crear($input = null): void {
         try {
-            $requeridos = ['calendario_id', 'paciente_id', 'medico_id', 'fecha_cita', 'hora_cita'];
-            foreach ($requeridos as $campo) {
-                if (empty($input[$campo])) {
-                    http_response_code(400);
-                    echo json_encode(["status" => "error", "mensaje" => "El campo '$campo' es obligatorio."], JSON_UNESCAPED_UNICODE);
-                    return;
-                }
+            if (!is_array($input)) {
+                $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            }
+
+            $medicoId     = (int)($input['medico_id'] ?? 0);
+            $pacienteId   = (int)($input['paciente_id'] ?? 0);
+            $calendarioId = (int)($input['calendario_id'] ?? 0);
+            $fechaCita    = trim((string)($input['fecha_cita'] ?? $input['fecha'] ?? ''));
+            $horaCita     = trim((string)($input['hora_cita'] ?? $input['hora'] ?? '08:00:00'));
+            $sede         = trim((string)($input['sede'] ?? 'Consultorio Principal'));
+            $procedimiento = trim((string)($input['procedimiento'] ?? $input['motivo'] ?? 'Consulta Médica'));
+            $notas        = trim((string)($input['notas'] ?? ''));
+            $estadoCita   = trim((string)($input['estado_cita'] ?? $input['estado'] ?? 'reservada'));
+
+            if ($medicoId <= 0 || $pacienteId <= 0 || $fechaCita === '') {
+                http_response_code(400);
+                echo json_encode([
+                    "status"  => "error",
+                    "mensaje" => "Los campos medico_id, paciente_id y fecha_cita son obligatorios."
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $fechaCitaNorm = date('Y-m-d', strtotime($fechaCita));
+            if (strlen($horaCita) === 5) {
+                $horaCita .= ':00';
             }
 
             $pdo = Database::conectar();
-            // Ejecutar DDL ANTES de beginTransaction() para evitar commit implícito de MySQL
-            self::asegurarEsquemaCola($pdo);
+            CitaColaCheckInService::asegurarEsquemaCola($pdo);
+            CitaFinanciamientoService::asegurarEsquemaFinanciamiento($pdo);
 
-            $medicoId   = (int)$input['medico_id'];
-            $pacienteId = (int)$input['paciente_id'];
-            $fechaCita  = trim((string)$input['fecha_cita']);
-
-            $tsFechaCita = strtotime($fechaCita);
-            if ($tsFechaCita === false) {
-                http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "La fecha de la cita no es válida."], JSON_UNESCAPED_UNICODE);
-                return;
-            }
-            $fechaCitaNorm = date('Y-m-d', $tsFechaCita);
-
-            $calStmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE id = :id LIMIT 1");
-            $calStmt->execute([':id' => (int)$input['calendario_id']]);
-            $cal = $calStmt->fetch(PDO::FETCH_ASSOC);
-
-            if (!$cal) {
-                http_response_code(404);
-                echo json_encode(["status" => "error", "mensaje" => "Calendario no encontrado."], JSON_UNESCAPED_UNICODE);
-                return;
-            }
-
-            $modInput = strtolower(trim((string)($input['tipo_cita'] ?? $input['modalidad'] ?? '')));
-            $modCal   = strtolower(trim((string)($cal['modalidad'] ?? $cal['tipo_atencion'] ?? $cal['tipo_cita'] ?? '')));
-
-            if (
-                strpos($modInput, 'orden') !== false ||
-                strpos($modInput, 'llegada') !== false ||
-                strpos($modCal, 'orden') !== false ||
-                strpos($modCal, 'llegada') !== false
-            ) {
-                $tipoCitaDetectado = 'Orden de Llegada';
-            } else {
-                $tipoCitaDetectado = CitaColaCheckInService::detectarModalidadDia($cal['dias_config'] ?? null, $fechaCitaNorm);
-            }
-
-            $esOrdenLlegada  = (stripos($tipoCitaDetectado, 'orden') !== false);
-            $horaNormalizada = strlen($input['hora_cita']) === 5 ? $input['hora_cita'] . ':00' : $input['hora_cita'];
-            $estadoInicial   = $input['estado_cita'] ?? ($cal['default_status'] ?: 'reservada');
-
-            $procedimiento = trim((string)($input['procedimiento'] ?? ''));
-            if ($procedimiento === '' && !empty($input['servicios']) && is_array($input['servicios'])) {
-                $nombres = [];
-                foreach ($input['servicios'] as $srv) {
-                    if (is_string($srv) && trim($srv) !== '') {
-                        $nombres[] = trim($srv);
-                    } elseif (is_array($srv)) {
-                        $n = trim((string)($srv['nombre_servicio'] ?? $srv['nombre'] ?? ''));
-                        if ($n !== '') {
-                            $nombres[] = $n;
-                        }
+            // Detectar modalidad desde el calendario
+            $tipoCita = trim((string)($input['tipo_cita'] ?? ''));
+            if ($calendarioId <= 0) {
+                $stmtCalMed = $pdo->prepare("SELECT id, dias_config FROM gm_calendarios WHERE medico_id = :mid ORDER BY id ASC LIMIT 1");
+                $stmtCalMed->execute([':mid' => $medicoId]);
+                $calRow = $stmtCalMed->fetch(PDO::FETCH_ASSOC);
+                if ($calRow) {
+                    $calendarioId = (int)$calRow['id'];
+                    if ($tipoCita === '') {
+                        $tipoCita = CitaColaCheckInService::detectarModalidadDia($calRow['dias_config'] ?? null, $fechaCitaNorm);
                     }
                 }
-                $procedimiento = implode(', ', $nombres);
+            } elseif ($tipoCita === '') {
+                $stmtCal = $pdo->prepare("SELECT dias_config FROM gm_calendarios WHERE id = :cid LIMIT 1");
+                $stmtCal->execute([':cid' => $calendarioId]);
+                $diasJson = $stmtCal->fetchColumn();
+                $tipoCita = CitaColaCheckInService::detectarModalidadDia($diasJson ?: null, $fechaCitaNorm);
             }
-            if ($procedimiento === '') {
-                $procedimiento = 'Consulta General';
+            if ($tipoCita === '') {
+                $tipoCita = 'Hora Programada';
             }
 
+            // Resolver servicios y montos
             $serviciosResueltos = CitaFinanciamientoService::resolverServiciosCita(
                 $pdo,
                 $medicoId,
@@ -312,167 +170,108 @@ class CitaController {
                 $input['servicios_ids'] ?? null
             );
 
-            $totalUsd = isset($input['total_usd']) && (float)$input['total_usd'] > 0
-                ? (float)$input['total_usd']
-                : (isset($input['monto_usd']) && (float)$input['monto_usd'] > 0
-                    ? (float)$input['monto_usd']
-                    : (isset($input['monto_total']) && (float)$input['monto_total'] > 0
-                        ? (float)$input['monto_total']
-                        : (float)$serviciosResueltos['total']));
-
-            if ($totalUsd <= 0 && $serviciosResueltos['total'] > 0) {
-                $totalUsd = (float)$serviciosResueltos['total'];
-            }
-            $totalUsd = round($totalUsd, 2);
-
-            $finData = CitaFinanciamientoService::resolverFinanciamientoCita($pdo, $medicoId, $input, $serviciosResueltos, $totalUsd);
-            $cuotasSemanales  = (int)$finData['cuotas_semanales'];
-            $montoFinanciado  = (float)$finData['monto_financiado_usd'];
-            $montoContado     = (float)$finData['monto_contado_usd'];
-            $esFinanciadoFlag = ($montoFinanciado > 0) ? 1 : 0;
-
-            $hoyStr = date('Y-m-d');
-            $fechaMinimaStr = $hoyStr;
-            if ($montoFinanciado > 0 && $cuotasSemanales > 1) {
-                $diasMinimos = ($cuotasSemanales - 1) * 7;
-                $fechaMinimaStr = date('Y-m-d', strtotime("+{$diasMinimos} days"));
-                if ($fechaCitaNorm < $fechaMinimaStr) {
-                    http_response_code(422);
-                    echo json_encode([
-                        "status"           => "error",
-                        "mensaje"          => "Con {$cuotasSemanales} cuotas (1ra hoy y las siguientes cada semana), la fecha mínima de la consulta es {$fechaMinimaStr} para pagar la última cuota el día de la cita.",
-                        "fecha_minima"     => $fechaMinimaStr,
-                        "cuotas_semanales" => $cuotasSemanales
-                    ], JSON_UNESCAPED_UNICODE);
-                    return;
-                }
+            $totalCitaUsd = (float)($input['total_usd'] ?? $input['monto_usd'] ?? $input['monto'] ?? 0);
+            if ($totalCitaUsd <= 0 && $serviciosResueltos['total'] > 0) {
+                $totalCitaUsd = (float)$serviciosResueltos['total'];
             }
 
-            if ($esOrdenLlegada) {
-                $ocupStmt = $pdo->prepare("
-                    SELECT COUNT(*) 
-                    FROM gm_citas 
-                    WHERE medico_id = :med 
-                      AND calendario_id = :cal 
-                      AND fecha_cita = :fecha 
-                      AND estado_cita COLLATE utf8mb4_unicode_ci != 'cancelada' COLLATE utf8mb4_unicode_ci
-                ");
-                $ocupStmt->execute([
-                    ':med'   => $medicoId,
-                    ':cal'   => (int)$input['calendario_id'],
-                    ':fecha' => $fechaCitaNorm
-                ]);
-                $ocupados    = (int)$ocupStmt->fetchColumn();
-                $limiteCupos = max(
-                    1,
-                    (int)($cal['cupos_por_dia'] ?? $cal['cupos_dia'] ?? $cal['cupos_por_bloque'] ?? 1)
-                );
-
-                if ($ocupados >= $limiteCupos) {
-                    http_response_code(409);
-                    echo json_encode(["status" => "error", "mensaje" => "Ya se alcanzó el límite máximo de cupos para este día."], JSON_UNESCAPED_UNICODE);
-                    return;
-                }
-            } else {
-                $ocupStmt = $pdo->prepare("
-                    SELECT COUNT(*) 
-                    FROM gm_citas 
-                    WHERE medico_id = :med 
-                      AND fecha_cita = :fecha 
-                      AND hora_cita = :hora 
-                      AND estado_cita COLLATE utf8mb4_unicode_ci != 'cancelada' COLLATE utf8mb4_unicode_ci
-                ");
-                $ocupStmt->execute([
-                    ':med'   => $medicoId,
-                    ':fecha' => $fechaCitaNorm,
-                    ':hora'  => $horaNormalizada
-                ]);
-                $ocupados = (int)$ocupStmt->fetchColumn();
-
-                if ($ocupados >= max(1, (int)($cal['cupos_por_bloque'] ?? 1))) {
-                    http_response_code(409);
-                    echo json_encode(["status" => "error", "mensaje" => "Este bloque horario ya alcanzó el límite máximo de cupos disponibles."], JSON_UNESCAPED_UNICODE);
-                    return;
-                }
-            }
-
-            $numeroLlegada = 0;
-            if ($estadoInicial === 'en_espera') {
-                $maxStmt = $pdo->prepare("SELECT COALESCE(MAX(numero_llegada), 0) FROM gm_citas WHERE medico_id = :med AND fecha_cita = :fecha");
-                $maxStmt->execute([':med' => $medicoId, ':fecha' => $fechaCitaNorm]);
-                $numeroLlegada = (int)$maxStmt->fetchColumn() + 1;
-            }
+            $finData = CitaFinanciamientoService::resolverFinanciamientoCita(
+                $pdo,
+                $medicoId,
+                $input,
+                $serviciosResueltos,
+                $totalCitaUsd
+            );
+            $esFinanciado = ($finData['monto_financiado_usd'] > 0 && $finData['cuotas_semanales'] > 0) ? 1 : 0;
 
             $pdo->beginTransaction();
 
-            $sql = "INSERT INTO gm_citas 
-                    (calendario_id, paciente_id, medico_id, fecha_cita, hora_cita, procedimiento, total_usd, es_financiado, monto_contado_usd, monto_financiado_usd, cuotas_semanales, estado_cita, tipo_cita, numero_llegada)
-                    VALUES 
-                    (:cal, :pac, :med, :fecha, :hora, :proc, :total, :es_fin, :contado, :financiado, :cuotas, :estado, :tipo, :turno)";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([
-                ':cal'        => (int)$input['calendario_id'],
-                ':pac'        => $pacienteId,
-                ':med'        => $medicoId,
-                ':fecha'      => $fechaCitaNorm,
-                ':hora'       => $horaNormalizada,
-                ':proc'       => $procedimiento,
-                ':total'      => $totalUsd,
-                ':es_fin'     => $esFinanciadoFlag,
-                ':contado'    => $montoContado,
-                ':financiado' => $montoFinanciado,
-                ':cuotas'     => $cuotasSemanales,
-                ':estado'     => $estadoInicial,
-                ':tipo'       => $tipoCitaDetectado,
-                ':turno'      => $numeroLlegada
-            ]);
-
-            $citaId = (int)$pdo->lastInsertId();
-
-            $registroFin = CitaFinanciamientoService::registrarPlanesFinanciamientoCita(
-                $pdo,
-                $citaId,
-                $medicoId,
-                $pacienteId,
-                $fechaCitaNorm,
-                $procedimiento,
-                $input,
-                $finData
-            );
-
-            if ($pdo->inTransaction()) {
-                $pdo->commit();
+            $numLlegada = 0;
+            if (stripos($tipoCita, 'orden') !== false || stripos($tipoCita, 'llegada') !== false) {
+                $stmtNum = $pdo->prepare("SELECT COALESCE(MAX(numero_llegada), 0) + 1 FROM gm_citas WHERE medico_id = :mid AND fecha_cita = :fecha");
+                $stmtNum->execute([':mid' => $medicoId, ':fecha' => $fechaCitaNorm]);
+                $numLlegada = (int)$stmtNum->fetchColumn();
             }
 
-            $cxcIds          = $registroFin['cxc_ids'];
-            $finanzaId       = $registroFin['finanza_id'];
-            $primeraCuotaUsd = $registroFin['primera_cuota_usd'];
-            $cuotasGeneradas = CitaFinanciamientoService::obtenerCuotasPorCuentasIds($pdo, $cxcIds);
+            $colsDb = $pdo->query("SHOW COLUMNS FROM gm_citas")->fetchAll(PDO::FETCH_COLUMN);
 
-            http_response_code(201);
+            $campos = ['medico_id', 'paciente_id', 'fecha_cita', 'hora_cita', 'estado_cita'];
+            $valores = [
+                ':medico_id'   => $medicoId,
+                ':paciente_id' => $pacienteId,
+                ':fecha_cita'  => $fechaCitaNorm,
+                ':hora_cita'   => $horaCita,
+                ':estado_cita' => $estadoCita,
+            ];
+
+            $opcionales = [
+                'calendario_id'        => $calendarioId,
+                'tipo_cita'            => $tipoCita,
+                'sede'                 => $sede,
+                'procedimiento'        => $procedimiento,
+                'motivo'               => $procedimiento,
+                'notas'                => $notas,
+                'numero_llegada'       => $numLlegada,
+                'total_usd'            => $totalCitaUsd,
+                'monto_usd'            => $totalCitaUsd,
+                'es_financiado'        => $esFinanciado,
+                'monto_contado_usd'    => $finData['monto_contado_usd'],
+                'monto_financiado_usd' => $finData['monto_financiado_usd'],
+                'cuotas_semanales'     => $finData['cuotas_semanales'],
+            ];
+
+            foreach ($opcionales as $colName => $val) {
+                if (in_array($colName, $colsDb, true)) {
+                    $campos[] = $colName;
+                    $valores[':' . $colName] = $val;
+                }
+            }
+
+            $sqlIns = "INSERT INTO gm_citas (" . implode(', ', $campos) . ")
+                       VALUES (" . implode(', ', array_keys($valores)) . ")";
+            $stmtIns = $pdo->prepare($sqlIns);
+            $stmtIns->execute($valores);
+            $citaId = (int)$pdo->lastInsertId();
+
+            $resFin = [
+                'cxc_ids'           => [],
+                'finanza_id'        => null,
+                'primera_cuota_usd' => 0.00,
+            ];
+            if ($esFinanciado === 1) {
+                $resFin = CitaFinanciamientoService::registrarPlanesFinanciamientoCita(
+                    $pdo,
+                    $citaId,
+                    $medicoId,
+                    $pacienteId,
+                    $fechaCitaNorm,
+                    $procedimiento,
+                    $input,
+                    $finData
+                );
+            }
+
+            $pdo->commit();
+
+            $cuotasGeneradas = CitaFinanciamientoService::obtenerCuotasPorCuentasIds($pdo, $resFin['cxc_ids']);
+
             echo json_encode([
                 "status"               => "success",
                 "mensaje"              => "Cita médica agendada correctamente.",
                 "cita_id"              => $citaId,
-                "cxc_id"               => !empty($cxcIds) ? $cxcIds[0] : null,
-                "cxc_ids"              => $cxcIds,
-                "finanza_id"           => $finanzaId,
-                "tipo_cita"            => $tipoCitaDetectado,
-                "numero_llegada"       => $numeroLlegada,
-                "total_usd"            => number_format($totalUsd, 2, '.', ''),
-                "monto_contado_usd"    => number_format($montoContado, 2, '.', ''),
-                "monto_financiado_usd" => number_format($montoFinanciado, 2, '.', ''),
-                "cuotas_semanales"     => $cuotasSemanales,
-                "primera_cuota_usd"    => number_format($primeraCuotaUsd, 2, '.', ''),
-                "fecha_minima_cita"    => $fechaMinimaStr,
-                "es_financiado"        => $esFinanciadoFlag,
-                "tiene_financiamiento" => $esFinanciadoFlag === 1,
+                "tipo_cita"            => $tipoCita,
+                "numero_llegada"       => $numLlegada,
+                "total_usd"            => $totalCitaUsd,
+                "es_financiado"        => $esFinanciado,
+                "monto_contado_usd"    => $finData['monto_contado_usd'],
+                "monto_financiado_usd" => $finData['monto_financiado_usd'],
+                "cuotas_semanales"     => $finData['cuotas_semanales'],
+                "primera_cuota_usd"    => $resFin['primera_cuota_usd'],
                 "cuotas"               => $cuotasGeneradas,
-                "permite_cancelar"     => !($montoFinanciado > 0)
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Throwable $e) {
-            if ($pdo instanceof PDO && $pdo->inTransaction()) {
+            if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             http_response_code(500);
@@ -482,154 +281,74 @@ class CitaController {
 
     /**
      * PUT /api/citas
+     * Actualiza el estado (reservada, confirmada, en_espera, en_consulta, completada, cancelada),
+     * fecha, hora o notas de una cita existente.
      */
-    public static function actualizar($input) {
+    public static function actualizar($input = null): void {
         try {
-            $citaId = (int)($input['id'] ?? $input['cita_id'] ?? 0);
+            if (!is_array($input)) {
+                $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+            }
+            $citaId = (int)($input['id'] ?? $input['cita_id'] ?? $_GET['id'] ?? 0);
+
             if ($citaId <= 0) {
                 http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "Debe indicar el 'id' de la cita a actualizar."], JSON_UNESCAPED_UNICODE);
+                echo json_encode(["status" => "error", "mensaje" => "ID de cita requerido."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
             $pdo = Database::conectar();
-            self::asegurarEsquemaCola($pdo);
+            CitaColaCheckInService::asegurarEsquemaCola($pdo);
 
-            $stmtActual = $pdo->prepare("SELECT * FROM gm_citas WHERE id = :id LIMIT 1");
-            $stmtActual->execute([':id' => $citaId]);
-            $citaActual = $stmtActual->fetch(PDO::FETCH_ASSOC);
-
-            if (!$citaActual) {
-                http_response_code(404);
-                echo json_encode(["status" => "error", "mensaje" => "Cita no encontrada."], JSON_UNESCAPED_UNICODE);
-                return;
-            }
-
-            $esFinanciada = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $citaActual);
-
-            $campos = [];
+            $colsDb = $pdo->query("SHOW COLUMNS FROM gm_citas")->fetchAll(PDO::FETCH_COLUMN);
+            $sets   = [];
             $params = [':id' => $citaId];
-            $nuevoEstado = '';
 
-            if (!empty($input['estado_cita'])) {
-                $nuevoEstado = trim((string)$input['estado_cita']);
-                $estadoLowerCheck = strtolower($nuevoEstado);
-
-                if ($estadoLowerCheck === 'cancelada' && $esFinanciada) {
-                    http_response_code(403);
-                    echo json_encode([
-                        "status"  => "error",
-                        "codigo"  => "CITA_FINANCIADA_NO_CANCELABLE",
-                        "mensaje" => "Las citas con servicios financiados no se pueden cancelar ya que no admiten reembolso de dinero. Puede modificar la fecha de su cita."
-                    ], JSON_UNESCAPED_UNICODE);
-                    return;
+            $nuevoEstado = trim((string)($input['estado_cita'] ?? $input['estado'] ?? $input['estatus'] ?? ''));
+            if ($nuevoEstado !== '') {
+                if (in_array('estado_cita', $colsDb, true)) {
+                    $sets[] = "estado_cita = :estado_cita";
+                    $params[':estado_cita'] = $nuevoEstado;
                 }
-
-                $campos[] = "estado_cita = :estado";
-                $params[':estado'] = $nuevoEstado;
-
-                if ($nuevoEstado === 'en_espera' && (int)($citaActual['numero_llegada'] ?? 0) <= 0) {
-                    $maxStmt = $pdo->prepare("SELECT COALESCE(MAX(numero_llegada), 0) FROM gm_citas WHERE medico_id = :med AND fecha_cita = :fecha");
-                    $maxStmt->execute([
-                        ':med'   => (int)$citaActual['medico_id'],
-                        ':fecha' => $citaActual['fecha_cita']
-                    ]);
-                    $siguienteTurno = (int)$maxStmt->fetchColumn() + 1;
-                    $campos[] = "numero_llegada = :turno";
-                    $params[':turno'] = $siguienteTurno;
+                if (in_array('estado', $colsDb, true)) {
+                    $sets[] = "estado = :estado";
+                    $params[':estado'] = $nuevoEstado;
                 }
             }
 
-            $nuevaFechaNorm = null;
             if (!empty($input['fecha_cita'])) {
-                $tsNueva = strtotime(trim((string)$input['fecha_cita']));
-                if ($tsNueva === false) {
-                    http_response_code(400);
-                    echo json_encode(["status" => "error", "mensaje" => "La nueva fecha de la cita no es válida."], JSON_UNESCAPED_UNICODE);
-                    return;
-                }
-                $nuevaFechaNorm = date('Y-m-d', $tsNueva);
-
-                if ($esFinanciada) {
-                    $cuotasFin = max(1, (int)($citaActual['cuotas_semanales'] ?? 1));
-                    $fechaCreacionCita = !empty($citaActual['fecha_creacion'])
-                        ? date('Y-m-d', strtotime((string)$citaActual['fecha_creacion']))
-                        : (!empty($citaActual['created_at'])
-                            ? date('Y-m-d', strtotime((string)$citaActual['created_at']))
-                            : date('Y-m-d'));
-                    if ($cuotasFin > 1) {
-                        $diasMin = ($cuotasFin - 1) * 7;
-                        $minReprog = date('Y-m-d', strtotime($fechaCreacionCita . " +{$diasMin} days"));
-                        if ($nuevaFechaNorm < $minReprog) {
-                            http_response_code(422);
-                            echo json_encode([
-                                "status"       => "error",
-                                "mensaje"      => "La nueva fecha de consulta debe ser igual o posterior al {$minReprog} para cubrir las {$cuotasFin} cuotas semanales.",
-                                "fecha_minima" => $minReprog
-                            ], JSON_UNESCAPED_UNICODE);
-                            return;
-                        }
-                    }
-                }
-
-                $campos[] = "fecha_cita = :fecha";
-                $params[':fecha'] = $nuevaFechaNorm;
+                $sets[] = "fecha_cita = :fecha_cita";
+                $params[':fecha_cita'] = date('Y-m-d', strtotime((string)$input['fecha_cita']));
             }
-
             if (!empty($input['hora_cita'])) {
-                $horaNorm = strlen($input['hora_cita']) === 5 ? $input['hora_cita'] . ':00' : $input['hora_cita'];
-                $campos[] = "hora_cita = :hora";
-                $params[':hora'] = $horaNorm;
+                $h = trim((string)$input['hora_cita']);
+                if (strlen($h) === 5) $h .= ':00';
+                $sets[] = "hora_cita = :hora_cita";
+                $params[':hora_cita'] = $h;
             }
-            if (!empty($input['procedimiento'])) {
-                $procNuevo = trim($input['procedimiento']);
-                $campos[] = "procedimiento = :proc";
-                $params[':proc'] = $procNuevo;
-
-                $medId = (int)$citaActual['medico_id'];
-                if ($medId > 0) {
-                    $nuevoTotal = isset($input['total_usd'])
-                        ? (float)$input['total_usd']
-                        : CitaFinanciamientoService::calcularMontoServicios($pdo, $medId, $procNuevo, $input['servicios'] ?? null);
-                    $campos[] = "total_usd = :total";
-                    $params[':total'] = round($nuevoTotal, 2);
-                }
-            } elseif (isset($input['total_usd'])) {
-                $campos[] = "total_usd = :total";
-                $params[':total'] = round((float)$input['total_usd'], 2);
+            if (isset($input['sede']) && in_array('sede', $colsDb, true)) {
+                $sets[] = "sede = :sede";
+                $params[':sede'] = trim((string)$input['sede']);
+            }
+            if (isset($input['notas']) && in_array('notas', $colsDb, true)) {
+                $sets[] = "notas = :notas";
+                $params[':notas'] = trim((string)$input['notas']);
             }
 
-            if (empty($campos)) {
-                http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "No se enviaron campos para actualizar."], JSON_UNESCAPED_UNICODE);
-                return;
+            if (!empty($sets)) {
+                $stmt = $pdo->prepare("UPDATE gm_citas SET " . implode(', ', $sets) . " WHERE id = :id");
+                $stmt->execute($params);
             }
 
-            $sql = "UPDATE gm_citas SET " . implode(", ", $campos) . " WHERE id = :id";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute($params);
-
-            if ($nuevaFechaNorm !== null && $esFinanciada && class_exists(CuentasPorCobrarController::class)) {
-                CuentasPorCobrarController::actualizarFechaConsultaCita($pdo, $citaId, $nuevaFechaNorm);
-            }
-
-            $estadoLower = strtolower($nuevoEstado);
-            if ($estadoLower === 'en_consulta') {
-                self::registrarInicioTiempoAtencion(
-                    $pdo,
-                    $citaId,
-                    (int)$citaActual['medico_id'],
-                    (int)$citaActual['paciente_id']
-                );
-            } elseif ($estadoLower === 'completada') {
-                self::finalizarTiempoAtencion($pdo, $citaId);
+            if ($nuevoEstado === 'en_consulta') {
+                CitaColaCheckInService::registrarInicioTiempoAtencion($pdo, $citaId, 0, 0);
+            } elseif ($nuevoEstado === 'completada') {
+                CitaColaCheckInService::finalizarTiempoAtencion($pdo, $citaId);
             }
 
             echo json_encode([
                 "status"  => "success",
-                "mensaje" => $nuevaFechaNorm !== null && $esFinanciada
-                    ? "Fecha de cita reprogramada correctamente y actualizada en su plan de cuotas."
-                    : "Cita actualizada correctamente."
+                "mensaje" => "Cita actualizada correctamente."
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -638,27 +357,400 @@ class CitaController {
         }
     }
 
-    public static function registrarInicioTiempoAtencion(PDO $pdo, int $citaId, int $medicoId, int $pacienteId = 0): void {
-        CitaColaCheckInService::registrarInicioTiempoAtencion($pdo, $citaId, $medicoId, $pacienteId);
-    }
-
-    public static function finalizarTiempoAtencion(PDO $pdo, int $citaId): void {
-        CitaColaCheckInService::finalizarTiempoAtencion($pdo, $citaId);
-    }
-
-    public static function checkInQr($input): void {
+    /**
+     * POST /api/citas/check-in-qr
+     */
+    public static function checkInQr($input = null): void {
+        if (!is_array($input)) {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+        }
         CitaColaCheckInService::checkInQr($input);
     }
 
+    /**
+     * GET /marcar-llegada
+     */
     public static function renderizarCheckInWeb(): void {
         CitaColaCheckInService::renderizarCheckInWeb();
     }
 
-    public static function iniciarAtencion($input): void {
+    /**
+     * POST /api/citas/iniciar-atencion
+     */
+    public static function iniciarAtencion($input = null): void {
+        if (!is_array($input)) {
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+        }
         CitaColaCheckInService::iniciarAtencion($input);
     }
 
+    /**
+     * Normaliza una ruta o nombre de archivo de avatar hacia una URL pública HTTPS válida.
+     */
+    private static function normalizarUrlAvatar(?string $raw): string {
+        $val = trim((string)$raw);
+        if ($val === '' || strtolower($val) === 'null') {
+            return '';
+        }
+
+        if (preg_match('#^https?://#i', $val)) {
+            return preg_replace('#^http://#i', 'https://', $val);
+        }
+
+        $host = $_SERVER['HTTP_HOST'] ?? 'api.ginevapp.com';
+        $base = 'https://' . $host;
+
+        if (strpos($val, '/api/medico/avatar/ver') !== false) {
+            return $base . '/' . ltrim($val, '/');
+        }
+
+        $basename = basename($val);
+        if ($basename !== '' && $basename !== '.' && $basename !== '..') {
+            return $base . '/api/medico/avatar/ver?file=' . rawurlencode($basename);
+        }
+
+        return '';
+    }
+
+    /**
+     * Lee todos los pares clave => valor de gm_medico_meta buscando por cualquier ID asociado
+     * al médico (tanto user_id ej. 1001/1004 como el id de gm_usuarios_extendidos ej. 1/12).
+     */
+    private static function obtenerMetaMedico(PDO $pdo, array $idsCandidatos): array {
+        $meta = [];
+        $idsLimpios = array_values(array_unique(array_filter(array_map('intval', $idsCandidatos), static fn($v) => $v > 0)));
+        if (empty($idsLimpios)) {
+            return $meta;
+        }
+
+        try {
+            $placeholders = implode(',', array_fill(0, count($idsLimpios), '?'));
+            $stmt = $pdo->prepare("SELECT medico_id, meta_key, meta_value FROM gm_medico_meta WHERE medico_id IN ($placeholders)");
+            $stmt->execute($idsLimpios);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                $k = trim((string)($row['meta_key'] ?? ''));
+                $v = $row['meta_value'];
+                if ($k !== '' && $v !== null && trim((string)$v) !== '') {
+                    $meta[$k] = $v;
+                }
+            }
+        } catch (Exception $e) {}
+
+        return $meta;
+    }
+
+    /**
+     * GET /api/marketplace/medicos
+     * Devuelve el catálogo completo de médicos activos para el módulo Servicios del paciente.
+     */
     public static function listarMarketplace(): void {
-        CitaMarketplaceService::listarMarketplace();
+        try {
+            $pdo = Database::conectar();
+
+            $sql = "SELECT *
+                    FROM gm_usuarios_extendidos
+                    WHERE LOWER(TRIM(rol_medico)) IN ('medico', 'gm_medico')
+                    ORDER BY id ASC";
+            $medicos = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+
+            $stmtWpUser = null;
+            try {
+                $stmtWpUser = $pdo->prepare("SELECT ID, user_email, display_name FROM wp_users WHERE ID = :uid LIMIT 1");
+            } catch (Exception $e) {}
+
+            $resultado = [];
+            $idsProcesados = [];
+
+            foreach ($medicos as $med) {
+                $rowId = (int)($med['id'] ?? 0);
+                $uid   = (int)($med['user_id'] ?? 0);
+                if ($uid <= 0) {
+                    $uid = $rowId;
+                }
+                if ($uid <= 0 || isset($idsProcesados[$uid])) {
+                    continue;
+                }
+                $idsProcesados[$uid] = true;
+
+                $idsCandidatos = array_values(array_unique(array_filter([$uid, $rowId], static fn($v) => $v > 0)));
+                $placeholdersIds = implode(',', array_fill(0, count($idsCandidatos), '?'));
+
+                $meta = self::obtenerMetaMedico($pdo, $idsCandidatos);
+
+                $nombre    = trim((string)($med['nombre'] ?? $meta['nombre'] ?? $meta['first_name'] ?? ''));
+                $segNombre = trim((string)($med['segundo_nombre'] ?? $meta['segundo_nombre'] ?? ''));
+                $apellido  = trim((string)($med['apellido'] ?? $meta['apellido'] ?? $meta['last_name'] ?? ''));
+                $segApell  = trim((string)($med['segundo_apellido'] ?? $meta['segundo_apellido'] ?? ''));
+                $email     = trim((string)($med['email'] ?? $meta['email'] ?? ''));
+
+                if (($nombre === '' && $apellido === '') || $email === '') {
+                    if ($stmtWpUser !== null) {
+                        try {
+                            $stmtWpUser->execute([':uid' => $uid]);
+                            $wpRow = $stmtWpUser->fetch(PDO::FETCH_ASSOC);
+                            if ($wpRow) {
+                                if ($email === '') {
+                                    $email = trim((string)($wpRow['user_email'] ?? ''));
+                                }
+                                if ($nombre === '' && $apellido === '') {
+                                    $disp = trim((string)($wpRow['display_name'] ?? ''));
+                                    if ($disp !== '') {
+                                        $partesNom = preg_split('/\s+/', $disp, 2);
+                                        $nombre   = $partesNom[0] ?? '';
+                                        $apellido = $partesNom[1] ?? '';
+                                    }
+                                }
+                            }
+                        } catch (Exception $e) {}
+                    }
+                }
+
+                // Evitar confundir 'activo'/'inactivo' en la columna estado con el estado geográfico
+                $estadoColRaw = trim((string)($med['estado'] ?? ''));
+                $esEstatusCuenta = in_array(strtolower($estadoColRaw), ['activo', 'inactivo', 'pendiente', 'suspendido', '1', '0'], true);
+
+                $paisBase = trim((string)($meta['pais'] ?? $meta['pais_fiscal'] ?? $med['pais'] ?? 'Venezuela'));
+                if ($paisBase === '' || strtolower($paisBase) === 'null') {
+                    $paisBase = 'Venezuela';
+                }
+
+                $estadoBase = trim((string)($meta['estado'] ?? $meta['estado_ubicacion'] ?? $meta['estado_fiscal'] ?? (!$esEstatusCuenta ? $estadoColRaw : '')));
+                if (strtolower($estadoBase) === 'null') {
+                    $estadoBase = '';
+                }
+
+                $ciudadBase = trim((string)($meta['ciudad'] ?? $meta['ciudad_ubicacion'] ?? $med['ciudad'] ?? ''));
+                if (strtolower($ciudadBase) === 'null') {
+                    $ciudadBase = '';
+                }
+                if ($ciudadBase === '' && in_array(strtoupper($estadoBase), ['CARCAS', 'CARACAS', 'DISTRITO CAPITAL', 'DTO CAPITAL'], true)) {
+                    $ciudadBase = 'Caracas';
+                }
+
+                $dirBase = trim((string)($meta['direccion_detalle'] ?? $meta['direccion'] ?? $meta['direccion_fiscal'] ?? $med['direccion_detalle'] ?? ''));
+                if (strtolower($dirBase) === 'null') {
+                    $dirBase = '';
+                }
+
+                $sedes = [];
+
+                // Fuente A: gm_medico_meta -> sedes_multiples
+                if (!empty($meta['sedes_multiples'])) {
+                    $parsedMetaSedes = is_string($meta['sedes_multiples'])
+                        ? json_decode($meta['sedes_multiples'], true)
+                        : $meta['sedes_multiples'];
+
+                    if (is_array($parsedMetaSedes)) {
+                        foreach ($parsedMetaSedes as $idx => $sItem) {
+                            if (is_array($sItem)) {
+                                $sedes[] = [
+                                    'id'        => (int)($sItem['id'] ?? ($idx + 1)),
+                                    'nombre'    => trim((string)($sItem['nombre'] ?? $sItem['nombre_sede'] ?? ('Sede ' . ($idx + 1)))),
+                                    'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                    'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
+                                    'ciudad'    => trim((string)($sItem['ciudad'] ?? $sItem['ubicacion'] ?? $ciudadBase)),
+                                    'direccion' => trim((string)($sItem['direccion'] ?? $sItem['direccion_detalle'] ?? $dirBase)),
+                                    'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
+                                    'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
+                                ];
+                            } elseif (is_string($sItem) && trim($sItem) !== '') {
+                                $sedes[] = [
+                                    'id'        => $idx + 1,
+                                    'nombre'    => trim($sItem),
+                                    'pais'      => $paisBase,
+                                    'estado'    => $estadoBase,
+                                    'ciudad'    => $ciudadBase,
+                                    'direccion' => $dirBase,
+                                    'lat'       => null,
+                                    'lng'       => null,
+                                ];
+                            }
+                        }
+                    }
+                }
+
+                // Fuente B: Tabla dedicada gm_sedes
+                if (empty($sedes)) {
+                    try {
+                        $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id IN ($placeholdersIds)");
+                        $stmtSedes->execute($idsCandidatos);
+                        $rowsSedes = $stmtSedes->fetchAll(PDO::FETCH_ASSOC);
+                        foreach ($rowsSedes as $rs) {
+                            $sedes[] = [
+                                'id'        => (int)($rs['id'] ?? 0),
+                                'nombre'    => trim((string)($rs['nombre'] ?? $rs['nombre_sede'] ?? 'Sede')),
+                                'pais'      => trim((string)($rs['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                'estado'    => trim((string)($rs['estado'] ?? $estadoBase)),
+                                'ciudad'    => trim((string)($rs['ciudad'] ?? $ciudadBase)),
+                                'direccion' => trim((string)($rs['direccion'] ?? $rs['direccion_detalle'] ?? $dirBase)),
+                                'lat'       => $rs['lat'] ?? $rs['latitud'] ?? null,
+                                'lng'       => $rs['lng'] ?? $rs['longitud'] ?? null,
+                            ];
+                        }
+                    } catch (Exception $e) {}
+                }
+
+                // Fuente C: gm_configuracion -> sedes_medico_{id}
+                if (empty($sedes)) {
+                    foreach ($idsCandidatos as $cid) {
+                        try {
+                            $stmtCfg = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
+                            $stmtCfg->execute([':k' => 'sedes_medico_' . $cid]);
+                            $jsonSedes = $stmtCfg->fetchColumn();
+                            if ($jsonSedes) {
+                                $parsed = json_decode((string)$jsonSedes, true);
+                                if (is_array($parsed)) {
+                                    foreach ($parsed as $idx => $sItem) {
+                                        if (is_array($sItem)) {
+                                            $sedes[] = [
+                                                'id'        => $idx + 1,
+                                                'nombre'    => trim((string)($sItem['nombre'] ?? 'Sede ' . ($idx + 1))),
+                                                'pais'      => trim((string)($sItem['pais'] ?? $paisBase)) ?: 'Venezuela',
+                                                'estado'    => trim((string)($sItem['estado'] ?? $estadoBase)),
+                                                'ciudad'    => trim((string)($sItem['ciudad'] ?? $ciudadBase)),
+                                                'direccion' => trim((string)($sItem['direccion'] ?? $dirBase)),
+                                                'lat'       => $sItem['lat'] ?? $sItem['latitud'] ?? null,
+                                                'lng'       => $sItem['lng'] ?? $sItem['longitud'] ?? null,
+                                            ];
+                                        }
+                                    }
+                                    if (!empty($sedes)) break;
+                                }
+                            }
+                        } catch (Exception $e) {}
+                    }
+                }
+
+                $calendarioId = 0;
+                try {
+                    $stmtCal = $pdo->prepare("SELECT id, nombre_calendario, dias_config FROM gm_calendarios WHERE medico_id IN ($placeholdersIds) ORDER BY id ASC");
+                    $stmtCal->execute($idsCandidatos);
+                    $cals = $stmtCal->fetchAll(PDO::FETCH_ASSOC);
+                    if (!empty($cals)) {
+                        $calendarioId = (int)$cals[0]['id'];
+                        if (empty($sedes)) {
+                            $nombresVistos = [];
+                            foreach ($cals as $calRow) {
+                                $diasCfg = json_decode((string)($calRow['dias_config'] ?? ''), true);
+                                if (is_array($diasCfg)) {
+                                    foreach ($diasCfg as $dInfo) {
+                                        if (is_array($dInfo) && !empty($dInfo['sede'])) {
+                                            $nomSede = trim((string)$dInfo['sede']);
+                                            if ($nomSede !== '' && !in_array($nomSede, $nombresVistos, true)) {
+                                                $nombresVistos[] = $nomSede;
+                                                $sedes[] = [
+                                                    'id'        => count($sedes) + 1,
+                                                    'nombre'    => $nomSede,
+                                                    'pais'      => $paisBase,
+                                                    'estado'    => $estadoBase,
+                                                    'ciudad'    => $ciudadBase,
+                                                    'direccion' => $dirBase,
+                                                    'lat'       => null,
+                                                    'lng'       => null,
+                                                ];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception $e) {}
+
+                if (empty($sedes)) {
+                    $sedes[] = [
+                        'id'        => 0,
+                        'nombre'    => 'Consultorio Principal',
+                        'pais'      => $paisBase,
+                        'estado'    => $estadoBase,
+                        'ciudad'    => $ciudadBase,
+                        'direccion' => $dirBase,
+                        'lat'       => $meta['lat'] ?? $meta['latitud'] ?? $med['lat'] ?? null,
+                        'lng'       => $meta['lng'] ?? $meta['longitud'] ?? $med['lng'] ?? null,
+                    ];
+                }
+
+                $stmtServ = $pdo->prepare("
+                    SELECT *
+                    FROM gm_servicios
+                    WHERE medico_id IN ($placeholdersIds)
+                      AND (estado IS NULL OR TRIM(LOWER(estado)) != 'inactivo')
+                    ORDER BY CASE WHEN LOWER(TRIM(tipo)) = 'combo' THEN 0 ELSE 1 END, nombre_servicio ASC
+                ");
+                $stmtServ->execute($idsCandidatos);
+                $servicios = $stmtServ->fetchAll(PDO::FETCH_ASSOC);
+
+                $avatarRaw = trim((string)(
+                    $meta['avatar_url']
+                    ?? $meta['avatar']
+                    ?? $med['avatar_url']
+                    ?? $med['avatar']
+                    ?? ''
+                ));
+                if ($avatarRaw === '') {
+                    foreach ($idsCandidatos as $cid) {
+                        try {
+                            $stmtMeta = $pdo->prepare("SELECT valor FROM gm_configuracion WHERE clave = :k LIMIT 1");
+                            $stmtMeta->execute([':k' => 'avatar_medico_' . $cid]);
+                            $avatarRaw = trim((string)($stmtMeta->fetchColumn() ?: ''));
+                            if ($avatarRaw !== '') break;
+                        } catch (Exception $e) {}
+                    }
+                }
+                $avatarUrl = self::normalizarUrlAvatar($avatarRaw);
+
+                $redesRaw = $meta['redes_sociales'] ?? $med['redes_sociales'] ?? '';
+                $redesDecoded = is_string($redesRaw) ? json_decode($redesRaw, true) : $redesRaw;
+
+                $especialidad = trim((string)($meta['especialidad'] ?? $med['especialidad'] ?? $med['ocupacion'] ?? ''));
+                if ($especialidad === '' || strtolower($especialidad) === 'null') {
+                    $especialidad = 'Especialista Médico';
+                }
+
+                $resultado[] = [
+                    'id'                => $rowId,
+                    'user_id'           => $uid,
+                    'medico_id'         => $uid,
+                    'calendario_id'     => $calendarioId,
+                    'nombre'            => $nombre,
+                    'segundo_nombre'    => $segNombre,
+                    'apellido'          => $apellido,
+                    'segundo_apellido'  => $segApell,
+                    'sexo'              => trim((string)($meta['sexo'] ?? $med['sexo'] ?? '')),
+                    'especialidad'      => $especialidad,
+                    'universidad'       => trim((string)($meta['universidad'] ?? $med['universidad'] ?? '')),
+                    'tagline'           => trim((string)($meta['tagline'] ?? $meta['bio'] ?? $med['tagline'] ?? '')),
+                    'bio'               => trim((string)($meta['bio'] ?? $meta['tagline'] ?? $med['tagline'] ?? '')),
+                    'mpps'              => trim((string)($meta['mpps'] ?? $med['mpps'] ?? '')),
+                    'cmm'               => trim((string)($meta['cmm'] ?? $med['cmm'] ?? '')),
+                    'redes_sociales'    => is_array($redesDecoded) ? $redesDecoded : [],
+                    'whatsapp'          => trim((string)($meta['whatsapp'] ?? $med['whatsapp'] ?? '')),
+                    'email'             => $email,
+                    'pais'              => $paisBase,
+                    'estado'            => $estadoBase,
+                    'ciudad'            => $ciudadBase,
+                    'direccion_detalle' => $dirBase,
+                    'avatar_url'        => $avatarUrl,
+                    'sedes'             => $sedes,
+                    'servicios'         => $servicios,
+                ];
+            }
+
+            usort($resultado, static function (array $a, array $b): int {
+                $na = trim(($a['nombre'] ?? '') . ' ' . ($a['apellido'] ?? ''));
+                $nb = trim(($b['nombre'] ?? '') . ' ' . ($b['apellido'] ?? ''));
+                return strcasecmp($na, $nb);
+            });
+
+            echo json_encode([
+                "status"  => "success",
+                "total"   => count($resultado),
+                "medicos" => $resultado
+            ], JSON_UNESCAPED_UNICODE);
+
+        } catch (Exception $e) {
+            http_response_code(500);
+            echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        }
     }
 }
