@@ -996,16 +996,19 @@ class CuentasPorCobrarController {
 
             $descBase    = trim((string)($cuenta['descripcion'] ?? 'Servicio financiado'));
             $conceptoFin = "Cuota ({$rep['cuota_numero']}/{$totalCuotas}) - {$descBase} - {$rep['metodo_pago']} Ref: {$rep['referencia']}";
+            $citaId      = !empty($cuenta['cita_id']) ? (int)$cuenta['cita_id'] : null;
 
             $insFin = $pdo->prepare("
                 INSERT INTO gm_finanzas
-                (medico_id, paciente_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv)
+                (medico_id, paciente_id, cita_id, cuenta_cobrar_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv)
                 VALUES
-                (:med, :pac, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
+                (:med, :pac, :cid, :cxcid, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
             ");
             $insFin->execute([
                 ':med'      => (int)$cuenta['titular_id'],
                 ':pac'      => (int)$cuenta['deudor_id'],
+                ':cid'      => $citaId,
+                ':cxcid'    => $cuentaId,
                 ':fecha'    => $rep['fecha_pago'],
                 ':concepto' => mb_substr($conceptoFin, 0, 250),
                 ':debe'     => $montoUsd,
@@ -1093,6 +1096,7 @@ class CuentasPorCobrarController {
 
             $nuevoSaldoUsd = null;
             $nuevoSaldoBs  = null;
+            $citaId        = null;
 
             if ($cuentaId > 0) {
                 $stmtCxc = $pdo->prepare("SELECT * FROM gm_cuentas_por_cobrar WHERE id = :id LIMIT 1 FOR UPDATE");
@@ -1108,6 +1112,7 @@ class CuentasPorCobrarController {
 
                 $titularId = $titularId > 0 ? $titularId : (int)$cuenta['titular_id'];
                 $deudorId  = $deudorId > 0 ? $deudorId : (int)$cuenta['deudor_id'];
+                $citaId    = !empty($cuenta['cita_id']) ? (int)$cuenta['cita_id'] : null;
 
                 $debeActualUsd  = round((float)$cuenta['debe_usd'], 2);
                 $haberActualUsd = round((float)$cuenta['haber_usd'], 2);
@@ -1165,13 +1170,15 @@ class CuentasPorCobrarController {
 
             $insFin = $pdo->prepare("
                 INSERT INTO gm_finanzas
-                (medico_id, paciente_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv)
+                (medico_id, paciente_id, cita_id, cuenta_cobrar_id, historia_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv)
                 VALUES
-                (:med, :pac, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
+                (:med, :pac, :cid, :cxcid, NULL, :fecha, :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa)
             ");
             $insFin->execute([
                 ':med'      => $titularId,
                 ':pac'      => $deudorId,
+                ':cid'      => $citaId,
+                ':cxcid'    => $cuentaId > 0 ? $cuentaId : null,
                 ':fecha'    => $fechaMov,
                 ':concepto' => $conceptoFinal,
                 ':debe'     => $montoUsd,

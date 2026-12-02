@@ -611,7 +611,8 @@ class BiolinkController {
     /**
      * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId),
      * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas (Cuota 1 = hoy, intermedias = semanal,
-     * Última cuota = día de la consulta $fechaCita) y asienta la 1ra cuota en el 'debe' de gm_finanzas.
+     * Última cuota = día de la consulta $fechaCita) y asienta la 1ra cuota en el 'debe' de gm_finanzas
+     * vinculada a su cuenta_cobrar_id.
      */
     private static function registrarCuentasPorCobrarFinanciamiento(
         PDO $pdo,
@@ -684,6 +685,7 @@ class BiolinkController {
             $montoTotal  = $plan['monto_total_usd'];
             $nomServicio = $plan['nombre_servicio'];
             $descCxc     = "{$nomServicio} ({$numCuotas} cuotas) — Cita #{$citaId}";
+            $cxcId       = 0;
 
             if (class_exists(CuentasPorCobrarController::class)) {
                 $cxcId = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
@@ -705,7 +707,7 @@ class BiolinkController {
                 }
             }
 
-            // Asentar 1ra cuota en el 'debe' de gm_finanzas
+            // Asentar 1ra cuota en el 'debe' de gm_finanzas vinculada a cuenta_cobrar_id
             $primeraCuotaUsd = round($montoTotal / $numCuotas, 2);
             $debeBs = round($primeraCuotaUsd * $tasaBcv, 2);
 
@@ -729,14 +731,15 @@ class BiolinkController {
 
                 $insFin = $pdo->prepare("
                     INSERT INTO gm_finanzas
-                        (medico_id, paciente_id, cita_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
+                        (medico_id, paciente_id, cita_id, cuenta_cobrar_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
                     VALUES
-                        (:med, :pac, :cid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
+                        (:med, :pac, :cid, :cxcid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
                 ");
                 $insFin->execute([
                     ':med'      => $medicoId,
                     ':pac'      => $pacienteId,
                     ':cid'      => $citaId,
+                    ':cxcid'    => $cxcId > 0 ? $cxcId : null,
                     ':concepto' => $conceptoCuota,
                     ':debe'     => $primeraCuotaUsd,
                     ':saldo'    => $nuevoSaldoUsd,

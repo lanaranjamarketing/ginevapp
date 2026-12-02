@@ -40,6 +40,7 @@ class CitaFinanciamientoService {
                     paciente_id INT NOT NULL DEFAULT 0,
                     cita_id INT NULL,
                     historia_id INT NULL,
+                    cuenta_cobrar_id MEDIUMINT(9) NULL,
                     fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     concepto VARCHAR(500) NOT NULL DEFAULT '',
                     debe DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -51,7 +52,8 @@ class CitaFinanciamientoService {
                     tasa_bcv DECIMAL(12,4) NOT NULL DEFAULT 1.0000,
                     facturado TINYINT(1) NOT NULL DEFAULT 0,
                     INDEX idx_fin_medico_pac (medico_id, paciente_id),
-                    INDEX idx_fin_fecha (fecha)
+                    INDEX idx_fin_fecha (fecha),
+                    INDEX idx_fin_cuenta_cobrar (cuenta_cobrar_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             ");
         } catch (Exception $e) {}
@@ -298,7 +300,7 @@ class CitaFinanciamientoService {
 
     /**
      * Registra las cuentas por cobrar con cuotas semanales y asienta la 1ra cuota
-     * en el debe de gm_finanzas dentro de la transacción de creación de la cita.
+     * en el debe de gm_finanzas vinculada a su cuenta_cobrar_id.
      */
     public static function registrarPlanesFinanciamientoCita(
         PDO $pdo,
@@ -347,6 +349,7 @@ class CitaFinanciamientoService {
             $primeraCuotaUsd = round($primeraCuotaUsd + $cuota1PlanUsd, 2);
 
             $descCxc = "{$nomSrvPlan} ({$numCuotasPlan} cuotas) — Cita #{$citaId}";
+            $cxcIdItem = 0;
 
             if (class_exists(CuentasPorCobrarController::class)) {
                 $cxcIdItem = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
@@ -368,7 +371,7 @@ class CitaFinanciamientoService {
                 }
             }
 
-            // Asentar 1ra cuota en el 'debe' de gm_finanzas
+            // Asentar 1ra cuota en el 'debe' de gm_finanzas vinculada a cuenta_cobrar_id
             $debeBs = round($cuota1PlanUsd * $tasaBcv, 2);
             $saldoPrevStmt = $pdo->prepare("
                 SELECT COALESCE(saldo, 0) AS saldo_usd, COALESCE(saldo_bs, 0) AS saldo_bs
@@ -389,14 +392,15 @@ class CitaFinanciamientoService {
 
             $insFin = $pdo->prepare("
                 INSERT INTO gm_finanzas
-                    (medico_id, paciente_id, cita_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
+                    (medico_id, paciente_id, cita_id, cuenta_cobrar_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
                 VALUES
-                    (:med, :pac, :cid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
+                    (:med, :pac, :cid, :cxcid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
             ");
             $insFin->execute([
                 ':med'      => $medicoId,
                 ':pac'      => $pacienteId,
                 ':cid'      => $citaId,
+                ':cxcid'    => $cxcIdItem > 0 ? $cxcIdItem : null,
                 ':concepto' => $conceptoCuota,
                 ':debe'     => $cuota1PlanUsd,
                 ':saldo'    => $nuevoSaldoUsd,

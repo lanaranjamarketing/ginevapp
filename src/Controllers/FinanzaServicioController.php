@@ -59,6 +59,23 @@ class FinanzaServicioController {
                 }
             }
 
+            // Asegurar columna cuenta_cobrar_id en gm_finanzas para vincular cuotas financiadas
+            try {
+                $stmtCxcCol = $pdo->prepare("
+                    SELECT COUNT(*)
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'gm_finanzas'
+                      AND COLUMN_NAME = 'cuenta_cobrar_id'
+                ");
+                $stmtCxcCol->execute();
+                if ((int)$stmtCxcCol->fetchColumn() === 0) {
+                    $pdo->exec("ALTER TABLE `gm_finanzas` ADD COLUMN `cuenta_cobrar_id` mediumint(9) DEFAULT NULL, ADD INDEX `idx_fin_cuenta_cobrar` (`cuenta_cobrar_id`)");
+                }
+            } catch (Exception $e) {
+                // La tabla o columna ya existe
+            }
+
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS `gm_cuentas_por_cobrar` (
                     `id` mediumint(9) NOT NULL AUTO_INCREMENT,
@@ -541,6 +558,7 @@ class FinanzaServicioController {
     public static function listarFinanzas() {
         try {
             $pdo = Database::conectar();
+            self::asegurarEsquemaFinanciamientoYCobros($pdo);
             if (class_exists(FacturaPdfGenerator::class)) {
                 FacturaPdfGenerator::asegurarColumnasFacturacion($pdo);
             }
