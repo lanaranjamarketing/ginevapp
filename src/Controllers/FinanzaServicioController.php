@@ -595,10 +595,18 @@ class FinanzaServicioController {
                         f.*,
                         CONCAT(p.nombre, ' ', p.apellido) AS paciente_nombre,
                         p.cedula AS paciente_cedula,
-                        CONCAT('Dr(a). ', m.nombre, ' ', m.apellido) AS medico_nombre
+                        CONCAT('Dr(a). ', m.nombre, ' ', m.apellido) AS medico_nombre,
+                        cxc.debe_usd AS cxc_debe_usd,
+                        cxc.haber_usd AS cxc_haber_usd,
+                        cxc.saldo_usd AS cxc_saldo_usd,
+                        cxc.cantidad_cuotas AS cxc_cantidad_cuotas,
+                        cxc.cuotas_pagadas AS cxc_cuotas_pagadas,
+                        cxc.estado AS cxc_estado,
+                        cxc.descripcion AS cxc_descripcion
                     FROM gm_finanzas f
                     LEFT JOIN gm_usuarios_extendidos p ON f.paciente_id = p.user_id
                     LEFT JOIN gm_usuarios_extendidos m ON f.medico_id = m.user_id
+                    LEFT JOIN gm_cuentas_por_cobrar cxc ON f.cuenta_cobrar_id = cxc.id
                     WHERE $whereSql
                     ORDER BY f.fecha DESC, f.id DESC";
 
@@ -611,12 +619,22 @@ class FinanzaServicioController {
             $totalDebeBs   = 0;
             $totalHaberBs  = 0;
 
-            foreach ($movimientos as $m) {
+            foreach ($movimientos as &$m) {
                 $totalDebeUsd  += (float)$m['debe'];
                 $totalHaberUsd += (float)$m['haber'];
                 $totalDebeBs   += (float)($m['debe_bs'] ?? 0);
                 $totalHaberBs  += (float)($m['haber_bs'] ?? 0);
+
+                $cxcId = (int)($m['cuenta_cobrar_id'] ?? 0);
+                $esFinanciado = $cxcId > 0;
+                $saldoCxc = $esFinanciado ? round((float)($m['cxc_saldo_usd'] ?? 0), 2) : 0.00;
+                $cuotasTot = $esFinanciado ? max(1, (int)($m['cxc_cantidad_cuotas'] ?? 1)) : 1;
+                $cuotasPag = $esFinanciado ? (int)($m['cxc_cuotas_pagadas'] ?? 0) : 1;
+
+                $m['es_financiamiento'] = $esFinanciado ? 1 : 0;
+                $m['puede_facturar'] = (!$esFinanciado || ($saldoCxc <= 0.009 && $cuotasPag >= $cuotasTot)) ? 1 : 0;
             }
+            unset($m);
 
             $kpisMedico = self::calcularKpisIngresosMedico($pdo, $medicoId);
 
@@ -804,6 +822,9 @@ class FinanzaServicioController {
 
     /**
      * POST /api/finanzas/facturar
+     * Bloquea la facturación individual de cuotas si el financiamiento aún tiene saldo pendiente.
+     * Cuando ya se completó el último pago (saldo_usd == 0), consolida todas las cuotas del
+     * financiamiento en una única Factura Serie A por el monto total.
      */
     public static function facturarMovimiento($input = null) {
         try {
@@ -818,22 +839,69 @@ class FinanzaServicioController {
                 return;
             }
 
+            $pdo = Database::conectar();
+            self::asegurarEsquemaFinanciamientoYCobros($pdo);
+            if (class_exists(FacturaPdfGenerator::class)) {
+                FacturaPdfGenerator::asegurarColumnasFacturacion($pdo);
+            }
+
+            $stmtCheck = $pdo->prepare("
+                SELECT f.id, f.cuenta_cobrar_id,
+                       cxc.saldo_usd, cxc.cantidad_cuotas, cxc.cuotas_pagadas
+                FROM gm_finanzas f
+                LEFT JOIN gm_cuentas_por_cobrar cxc ON f.cuenta_cobrar_id = cxc.id
+                WHERE f.id = :id
+                LIMIT 1
+            ");
+            $stmtCheck->execute([':id' => $finanzaId]);
+            $rowCheck = $stmtCheck->fetch(PDO::FETCH_ASSOC);
+
+            if (!$rowCheck) {
+                http_response_code(404);
+                echo json_encode(["status" => "error", "mensaje" => "Registro financiero no encontrado."], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $cxcId = (int)($rowCheck['cuenta_cobrar_id'] ?? 0);
+            if ($cxcId > 0) {
+                $saldoPendiente = round((float)($rowCheck['saldo_usd'] ?? 0), 2);
+                $cuotasTotales  = max(1, (int)($rowCheck['cantidad_cuotas'] ?? 1));
+                $cuotasPagadas  = (int)($rowCheck['cuotas_pagadas'] ?? 0);
+
+                if ($saldoPendiente > 0.009 || $cuotasPagadas < $cuotasTotales) {
+                    http_response_code(422);
+                    echo json_encode([
+                        "status"          => "error",
+                        "mensaje"         => "No se puede facturar una cuota individual. Este servicio financiado aún tiene {$cuotasPagadas}/{$cuotasTotales} cuotas pagadas (saldo pendiente: $" . number_format($saldoPendiente, 2) . "). Podrá emitir la factura consolidada al completar el último pago.",
+                        "saldo_pendiente" => $saldoPendiente,
+                        "cuotas_pagadas"  => $cuotasPagadas,
+                        "cantidad_cuotas" => $cuotasTotales,
+                    ], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+            }
+
             $temaOverride = [
                 'color_primario' => $input['color_primario'] ?? null,
             ];
 
-            $gen = FacturaPdfGenerator::generarFacturaPdf($finanzaId, null, $temaOverride);
+            $gen = FacturaPdfGenerator::generarFacturaPdf($finanzaId, $pdo, $temaOverride);
             if (empty($gen['url'])) {
                 http_response_code(404);
                 echo json_encode(["status" => "error", "mensaje" => "No se pudo generar la factura para este registro."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
+            $msgConsolidado = $cxcId > 0
+                ? "Factura consolidada Serie A N° " . $gen['numero_factura'] . " generada correctamente por la totalidad de las cuotas."
+                : "Factura Serie A N° " . $gen['numero_factura'] . " generada correctamente.";
+
             echo json_encode([
                 "status"          => "success",
-                "mensaje"         => "Factura Serie A N° " . $gen['numero_factura'] . " generada correctamente.",
+                "mensaje"         => $msgConsolidado,
                 "numero_factura"  => $gen['numero_factura'],
-                "url_factura_pdf" => $gen['url']
+                "url_factura_pdf" => $gen['url'],
+                "consolidada"     => $cxcId > 0 ? 1 : 0,
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {

@@ -117,6 +117,8 @@ class FacturaPdfGenerator {
     /**
      * Genera la Factura digital replicando la estructura oficial con datos dinámicos del médico,
      * especialidad real desde BD, firma digital individual, colores del tema activo y números en rojo.
+     * Si el registro pertenece a un financiamiento (cuenta_cobrar_id > 0), exige que el saldo sea $0.00
+     * y consolida todas las cuotas pagadas de esa cuenta en una sola factura.
      */
     public static function generarFacturaPdf(int $finanzaId, ?PDO $pdoExterno = null, array $temaOverride = []): array {
         $pdo = $pdoExterno ?? Database::conectar();
@@ -139,6 +141,39 @@ class FacturaPdfGenerator {
 
         if (!$finanza) {
             return ['html' => '', 'url' => '', 'numero_factura' => ''];
+        }
+
+        // Verificar si pertenece a un plan financiado (cuenta_cobrar_id > 0)
+        $cuentaCobrarId = (int)($finanza['cuenta_cobrar_id'] ?? 0);
+        $cuotasConsolidadas = [];
+        $cuentaInfo = null;
+
+        if ($cuentaCobrarId > 0) {
+            $stmtCxc = $pdo->prepare("SELECT * FROM gm_cuentas_por_cobrar WHERE id = :cid LIMIT 1");
+            $stmtCxc->execute([':cid' => $cuentaCobrarId]);
+            $cuentaInfo = $stmtCxc->fetch(PDO::FETCH_ASSOC);
+
+            if ($cuentaInfo) {
+                $saldoCxc = round((float)($cuentaInfo['saldo_usd'] ?? 0), 2);
+                $totCuotas = max(1, (int)($cuentaInfo['cantidad_cuotas'] ?? 1));
+                $pagCuotas = (int)($cuentaInfo['cuotas_pagadas'] ?? 0);
+
+                if ($saldoCxc > 0.009 || $pagCuotas < $totCuotas) {
+                    throw new Exception("No se puede emitir factura mientras el financiamiento tenga saldo pendiente ($" . number_format($saldoCxc, 2) . ").");
+                }
+            }
+
+            // Obtener todos los movimientos de ingresos (cuotas aprobadas) vinculados a esta cuenta por cobrar
+            $stmtMovsCxc = $pdo->prepare("
+                SELECT *
+                FROM gm_finanzas
+                WHERE cuenta_cobrar_id = :cid
+                  AND COALESCE(debe, 0) > 0
+                  AND COALESCE(concepto, '') NOT LIKE '%[EGRESO]%'
+                ORDER BY fecha ASC, id ASC
+            ");
+            $stmtMovsCxc->execute([':cid' => $cuentaCobrarId]);
+            $cuotasConsolidadas = $stmtMovsCxc->fetchAll(PDO::FETCH_ASSOC) ?: [];
         }
 
         $medicoId = (int)$finanza['medico_id'];
@@ -216,8 +251,18 @@ class FacturaPdfGenerator {
         $colorBorde = self::aclararHex($colorPrimario, 0.65);
 
         // Número de Factura independiente por médico y Número de Control exactamente igual
-        $numeroFactura = !empty($finanza['numero_factura'])
-            ? str_pad(trim((string)$finanza['numero_factura']), 6, '0', STR_PAD_LEFT)
+        $numeroFacturaExistente = trim((string)($finanza['numero_factura'] ?? ''));
+        if ($numeroFacturaExistente === '' && !empty($cuotasConsolidadas)) {
+            foreach ($cuotasConsolidadas as $ccItem) {
+                if (!empty($ccItem['numero_factura'])) {
+                    $numeroFacturaExistente = trim((string)$ccItem['numero_factura']);
+                    break;
+                }
+            }
+        }
+
+        $numeroFactura = $numeroFacturaExistente !== ''
+            ? str_pad($numeroFacturaExistente, 6, '0', STR_PAD_LEFT)
             : self::obtenerSiguienteNumeroFacturaMedico($pdo, $realMedicoId, $metas);
         $numeroControl = $numeroFactura;
 
@@ -249,25 +294,64 @@ class FacturaPdfGenerator {
         }
         $telefonoPac = !empty($finanza['p_whatsapp']) ? $finanza['p_whatsapp'] : '—';
 
-        // Fecha desglosada: DÍA / MES / AÑO
-        $tsFecha = !empty($finanza['fecha']) ? strtotime((string)$finanza['fecha']) : time();
+        // Fecha desglosada: DÍA / MES / AÑO (toma la fecha del último pago si es consolidada)
+        $fechaBaseEmision = (string)($finanza['fecha'] ?? '');
+        if (!empty($cuotasConsolidadas)) {
+            $ultimaFila = end($cuotasConsolidadas);
+            if (!empty($ultimaFila['fecha'])) {
+                $fechaBaseEmision = (string)$ultimaFila['fecha'];
+            }
+        }
+        $tsFecha = $fechaBaseEmision !== '' ? strtotime($fechaBaseEmision) : time();
         $diaEmision  = date('d', $tsFecha);
         $mesEmision  = date('m', $tsFecha);
         $anioEmision = date('Y', $tsFecha);
 
-        // Monto en Bolívares
-        $montoBs = (float)($finanza['debe_bs'] ?? 0);
-        if ($montoBs <= 0 && (float)($finanza['haber_bs'] ?? 0) > 0) {
-            $montoBs = (float)$finanza['haber_bs'];
-        }
-        if ($montoBs <= 0 && (float)($finanza['debe'] ?? 0) > 0) {
-            $tasa = (float)($finanza['tasa_bcv'] ?? 1);
-            $montoBs = round((float)$finanza['debe'] * ($tasa > 0 ? $tasa : 1), 2);
-        }
-        $montoBsFmt = number_format($montoBs, 2, ',', '.');
-
-        $concepto = trim((string)($finanza['concepto'] ?? 'HONORARIOS MÉDICOS'));
         $esc = static fn($v) => htmlspecialchars((string)($v ?? ''), ENT_QUOTES, 'UTF-8');
+
+        // Monto en Bolívares y Concepto (Consolidado vs Individual)
+        $montoBs = 0.00;
+        $concepto = trim((string)($finanza['concepto'] ?? 'HONORARIOS MÉDICOS'));
+        $detalleCuotasHtml = '';
+
+        if (!empty($cuotasConsolidadas)) {
+            $conceptoPrincipal = trim((string)($cuentaInfo['descripcion'] ?? ''));
+            if ($conceptoPrincipal !== '') {
+                $concepto = $conceptoPrincipal;
+            }
+
+            $itemsDetalle = [];
+            foreach ($cuotasConsolidadas as $movC) {
+                $bsFila = (float)($movC['debe_bs'] ?? 0);
+                if ($bsFila <= 0 && (float)($movC['debe'] ?? 0) > 0) {
+                    $tFila = (float)($movC['tasa_bcv'] ?? 1);
+                    $bsFila = round((float)$movC['debe'] * ($tFila > 0 ? $tFila : 1), 2);
+                }
+                $montoBs = round($montoBs + $bsFila, 2);
+
+                $fechaC = !empty($movC['fecha']) ? date('d/m/Y', strtotime((string)$movC['fecha'])) : '';
+                $usdC   = number_format((float)($movC['debe'] ?? 0), 2, ',', '.');
+                $bsCFmt = number_format($bsFila, 2, ',', '.');
+                $conC   = trim((string)($movC['concepto'] ?? 'Cuota pagada'));
+                $itemsDetalle[] = '<li>' . $esc($conC) . ($fechaC !== '' ? ' (' . $esc($fechaC) . ')' : '') . ' — <strong>Bs. ' . $esc($bsCFmt) . '</strong> ($' . $esc($usdC) . ')</li>';
+            }
+
+            $detalleCuotasHtml = '<div style="margin-top:6px; font-size:10.5px; color:#334155;">'
+                . '<strong>Desglose de cuotas canceladas (' . count($cuotasConsolidadas) . '):</strong>'
+                . '<ul style="margin:4px 0 0 16px; padding:0;">' . implode('', $itemsDetalle) . '</ul>'
+                . '</div>';
+        } else {
+            $montoBs = (float)($finanza['debe_bs'] ?? 0);
+            if ($montoBs <= 0 && (float)($finanza['haber_bs'] ?? 0) > 0) {
+                $montoBs = (float)$finanza['haber_bs'];
+            }
+            if ($montoBs <= 0 && (float)($finanza['debe'] ?? 0) > 0) {
+                $tasa = (float)($finanza['tasa_bcv'] ?? 1);
+                $montoBs = round((float)$finanza['debe'] * ($tasa > 0 ? $tasa : 1), 2);
+            }
+        }
+
+        $montoBsFmt = number_format($montoBs, 2, ',', '.');
 
         $firmaImgHtml = $firmaMedicoUrl !== ''
             ? '<div class="firma-img-wrap"><img src="' . $esc($firmaMedicoUrl) . '" alt="Firma ' . $esc($tituloMedicoFirma) . '"></div>'
@@ -519,6 +603,7 @@ class FacturaPdfGenerator {
                         <div style="font-size: 11px; color: #475569;">
                             PACIENTE: <strong>' . $esc($razonSocial) . '</strong>
                         </div>
+                        ' . $detalleCuotasHtml . '
 
                         <div class="firma-sello">
                             ' . $firmaImgHtml . '
@@ -591,16 +676,31 @@ class FacturaPdfGenerator {
         @file_put_contents($dir . $nombreArchivo, $html);
         $urlArchivo = $baseUrl . '/uploads/facturas_medicas/' . $nombreArchivo;
 
-        $upd = $pdo->prepare("
-            UPDATE gm_finanzas 
-            SET facturado = 1, numero_factura = :num, url_factura_pdf = :url 
-            WHERE id = :id
-        ");
-        $upd->execute([
-            ':num' => $numeroFactura,
-            ':url' => $urlArchivo,
-            ':id'  => $finanzaId
-        ]);
+        // Si es un servicio financiado, marcar TODAS las cuotas vinculadas a esta cuenta como facturadas
+        if ($cuentaCobrarId > 0) {
+            $updAll = $pdo->prepare("
+                UPDATE gm_finanzas 
+                SET facturado = 1, numero_factura = :num, url_factura_pdf = :url 
+                WHERE cuenta_cobrar_id = :cid
+                  AND COALESCE(debe, 0) > 0
+            ");
+            $updAll->execute([
+                ':num' => $numeroFactura,
+                ':url' => $urlArchivo,
+                ':cid' => $cuentaCobrarId,
+            ]);
+        } else {
+            $upd = $pdo->prepare("
+                UPDATE gm_finanzas 
+                SET facturado = 1, numero_factura = :num, url_factura_pdf = :url 
+                WHERE id = :id
+            ");
+            $upd->execute([
+                ':num' => $numeroFactura,
+                ':url' => $urlArchivo,
+                ':id'  => $finanzaId,
+            ]);
+        }
 
         return [
             'html'           => $html,
@@ -658,6 +758,7 @@ class FacturaPdfGenerator {
                     FROM gm_finanzas f
                     LEFT JOIN gm_usuarios_extendidos p ON f.paciente_id = p.user_id
                     WHERE f.medico_id = :med AND (f.numero_factura = :num OR f.numero_factura = :numPad)
+                    ORDER BY f.fecha DESC, f.id DESC
                     LIMIT 1
                 ");
                 $stmt->execute([':med' => $medId, ':num' => $numRaw, ':numPad' => $numPad]);
@@ -668,6 +769,7 @@ class FacturaPdfGenerator {
                     FROM gm_finanzas f
                     LEFT JOIN gm_usuarios_extendidos p ON f.paciente_id = p.user_id
                     WHERE f.numero_factura = :num OR f.numero_factura = :numPad OR f.id = :id
+                    ORDER BY f.fecha DESC, f.id DESC
                     LIMIT 1
                 ");
                 $stmt->execute([':num' => $numRaw, ':numPad' => $numPad, ':id' => $idLimpio]);
@@ -684,10 +786,35 @@ class FacturaPdfGenerator {
                       </div>';
             } else {
                 $numFmt = !empty($factura['numero_factura']) ? str_pad((string)$factura['numero_factura'], 6, '0', STR_PAD_LEFT) : str_pad((string)$factura['id'], 6, '0', STR_PAD_LEFT);
-                $montoBs = (float)($factura['debe_bs'] ?? 0);
-                if ($montoBs <= 0) {
-                    $montoBs = round((float)($factura['debe'] ?? 0) * max(1.0, (float)($factura['tasa_bcv'] ?? 1)), 2);
+                $cxcValId = (int)($factura['cuenta_cobrar_id'] ?? 0);
+                $montoBs = 0.00;
+                $conceptoVal = (string)($factura['concepto'] ?? '');
+
+                if ($cxcValId > 0) {
+                    $stmtSumVal = $pdo->prepare("
+                        SELECT COALESCE(SUM(debe_bs), 0) AS sum_bs, COALESCE(SUM(debe), 0) AS sum_usd
+                        FROM gm_finanzas
+                        WHERE cuenta_cobrar_id = :cid AND (numero_factura = :num OR numero_factura = :numPad)
+                    ");
+                    $stmtSumVal->execute([':cid' => $cxcValId, ':num' => $numRaw, ':numPad' => $numPad]);
+                    $sumRow = $stmtSumVal->fetch(PDO::FETCH_ASSOC);
+                    $montoBs = (float)($sumRow['sum_bs'] ?? 0);
+                    if ($montoBs <= 0) {
+                        $montoBs = round((float)($sumRow['sum_usd'] ?? 0) * max(1.0, (float)($factura['tasa_bcv'] ?? 1)), 2);
+                    }
+                    $stmtDescCxc = $pdo->prepare("SELECT descripcion FROM gm_cuentas_por_cobrar WHERE id = :cid LIMIT 1");
+                    $stmtDescCxc->execute([':cid' => $cxcValId]);
+                    $descCxc = $stmtDescCxc->fetchColumn();
+                    if ($descCxc) {
+                        $conceptoVal = (string)$descCxc;
+                    }
+                } else {
+                    $montoBs = (float)($factura['debe_bs'] ?? 0);
+                    if ($montoBs <= 0) {
+                        $montoBs = round((float)($factura['debe'] ?? 0) * max(1.0, (float)($factura['tasa_bcv'] ?? 1)), 2);
+                    }
                 }
+
                 $ced = (!empty($factura['p_tipo_id']) ? $factura['p_tipo_id'] . '-' : '') . ($factura['p_cedula'] ?? '');
                 $fechaEmision = !empty($factura['fecha']) ? date('d/m/Y', strtotime($factura['fecha'])) : '—';
 
@@ -718,7 +845,7 @@ class FacturaPdfGenerator {
                 }
                 echo '  <tr style="border-bottom:1px solid #f1f5f9;">
                             <td style="padding:12px; color:#64748b;"><strong>Concepto:</strong></td>
-                            <td style="padding:12px; color:#0f172a;">' . $esc($factura['concepto']) . '</td>
+                            <td style="padding:12px; color:#0f172a;">' . $esc($conceptoVal) . '</td>
                         </tr>
                         <tr style="border-bottom:1px solid #f1f5f9;">
                             <td style="padding:12px; color:#64748b;"><strong>Monto Total:</strong></td>

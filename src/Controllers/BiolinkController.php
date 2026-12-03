@@ -609,10 +609,10 @@ class BiolinkController {
     }
 
     /**
-     * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId),
-     * el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas (Cuota 1 = hoy, intermedias = semanal,
-     * Última cuota = día de la consulta $fechaCita) y asienta la 1ra cuota en el 'debe' de gm_finanzas
-     * vinculada a su cuenta_cobrar_id.
+     * Genera la Cabecera en gm_cuentas_por_cobrar (titular_id = medicoId, deudor_id = pacienteId)
+     * y el Detalle de cuotas programadas en gm_cuentas_por_cobrar_cuotas en estado 'pendiente'.
+     * No asienta la 1ra cuota en gm_finanzas al momento de agendar: el paciente debe reportar
+     * su pago antes de finalizar el día en curso y el consultorio validarlo para que sume al Libro Diario.
      */
     private static function registrarCuentasPorCobrarFinanciamiento(
         PDO $pdo,
@@ -629,7 +629,6 @@ class BiolinkController {
             return [];
         }
 
-        $tasaBcv = self::obtenerTasaBcvActual($pdo);
         $fechaBase = trim((string)($input['fecha_credito'] ?? date('Y-m-d')));
         if (strtotime($fechaBase) === false) {
             $fechaBase = date('Y-m-d');
@@ -685,7 +684,6 @@ class BiolinkController {
             $montoTotal  = $plan['monto_total_usd'];
             $nomServicio = $plan['nombre_servicio'];
             $descCxc     = "{$nomServicio} ({$numCuotas} cuotas) — Cita #{$citaId}";
-            $cxcId       = 0;
 
             if (class_exists(CuentasPorCobrarController::class)) {
                 $cxcId = CuentasPorCobrarController::crearCuentaPorCobrarConCuotas($pdo, [
@@ -706,48 +704,6 @@ class BiolinkController {
                     $cxcIds[] = $cxcId;
                 }
             }
-
-            // Asentar 1ra cuota en el 'debe' de gm_finanzas vinculada a cuenta_cobrar_id
-            $primeraCuotaUsd = round($montoTotal / $numCuotas, 2);
-            $debeBs = round($primeraCuotaUsd * $tasaBcv, 2);
-
-            try {
-                $saldoPrevStmt = $pdo->prepare("
-                    SELECT COALESCE(saldo, 0) AS saldo_usd, COALESCE(saldo_bs, 0) AS saldo_bs
-                    FROM gm_finanzas
-                    WHERE medico_id = :med
-                    ORDER BY id DESC
-                    LIMIT 1
-                ");
-                $saldoPrevStmt->execute([':med' => $medicoId]);
-                $prevRow = $saldoPrevStmt->fetch(PDO::FETCH_ASSOC);
-                $saldoPrevUsd = floatval($prevRow['saldo_usd'] ?? 0);
-                $saldoPrevBs  = floatval($prevRow['saldo_bs'] ?? 0);
-
-                $nuevoSaldoUsd = round($saldoPrevUsd + $primeraCuotaUsd, 2);
-                $nuevoSaldoBs  = round($saldoPrevBs + $debeBs, 2);
-
-                $conceptoCuota = "1ra cuota (1/{$numCuotas}) financiamiento BioLink - {$nomServicio} (Cita #{$citaId})";
-
-                $insFin = $pdo->prepare("
-                    INSERT INTO gm_finanzas
-                        (medico_id, paciente_id, cita_id, cuenta_cobrar_id, fecha, concepto, debe, haber, saldo, debe_bs, haber_bs, saldo_bs, tasa_bcv, facturado)
-                    VALUES
-                        (:med, :pac, :cid, :cxcid, NOW(), :concepto, :debe, 0.00, :saldo, :debe_bs, 0.00, :saldo_bs, :tasa, 0)
-                ");
-                $insFin->execute([
-                    ':med'      => $medicoId,
-                    ':pac'      => $pacienteId,
-                    ':cid'      => $citaId,
-                    ':cxcid'    => $cxcId > 0 ? $cxcId : null,
-                    ':concepto' => $conceptoCuota,
-                    ':debe'     => $primeraCuotaUsd,
-                    ':saldo'    => $nuevoSaldoUsd,
-                    ':debe_bs'  => $debeBs,
-                    ':saldo_bs' => $nuevoSaldoBs,
-                    ':tasa'     => $tasaBcv,
-                ]);
-            } catch (Throwable $_) {}
         }
 
         return $cxcIds;

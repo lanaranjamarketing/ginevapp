@@ -76,8 +76,10 @@ class CuentasPorCobrarController {
     /**
      * Crea una cuenta por cobrar en cabecera (gm_cuentas_por_cobrar) junto con
      * sus cuotas individuales en detalle (gm_cuentas_por_cobrar_cuotas).
-     * Regla de vencimientos:
-     *  - Cuota 1: mismo día de creación/agendamiento ($fechaCredito).
+     *
+     * Regla de negocio:
+     *  - Al agendar la cita, TODAS las cuotas nacen en estado 'pendiente' (haber_usd = 0.00).
+     *  - Cuota 1: vence hoy mismo ($fechaCredito) antes de que culmine el día en curso.
      *  - Cuotas intermedias (2 .. N-1): cada semana ($diasPaso) desde $fechaCredito.
      *  - Última cuota (N): día de asistencia a la consulta ($fechaCita), si está definida.
      */
@@ -93,8 +95,11 @@ class CuentasPorCobrarController {
         $numCuotas    = max(1, (int)($datos['cantidad_cuotas'] ?? 1));
         $frecuencia   = trim((string)($datos['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
         $debeUsd      = round((float)($datos['debe_usd'] ?? 0), 2);
-        $haberInicial = round(min($debeUsd, max(0.0, (float)($datos['haber_usd'] ?? 0))), 2);
-        $saldoUsd     = round(max(0.0, $debeUsd - $haberInicial), 2);
+
+        // Ninguna cuota se da por pagada al momento de agendar: el paciente debe reportar
+        // la 1ra cuota antes de finalizar el día en curso y el médico aprobarla.
+        $haberInicial = 0.00;
+        $saldoUsd     = $debeUsd;
 
         if ($titularId <= 0 || $deudorId <= 0 || $debeUsd <= 0) {
             return 0;
@@ -104,10 +109,7 @@ class CuentasPorCobrarController {
         $cuotaBase = round($debeUsd / $numCuotas, 2);
 
         $cuotasGeneradas = [];
-        $abonadoRest = $haberInicial;
-        $pagadasCount = 0;
         $proximaFechaVenc = $fechaCredito;
-        $encontroProxima = false;
 
         for ($i = 1; $i <= $numCuotas; $i++) {
             $montoCuota = ($i === $numCuotas)
@@ -115,8 +117,9 @@ class CuentasPorCobrarController {
                 : $cuotaBase;
 
             if ($i === 1) {
-                // 1ra cuota: se paga el mismo día que se crea/agenda la cita
+                // 1ra cuota: vence hoy mismo (antes de que termine el día en curso)
                 $fechaVenc = $fechaCredito;
+                $proximaFechaVenc = $fechaVenc;
             } elseif ($i === $numCuotas && $fechaCita !== '' && strtotime($fechaCita) !== false) {
                 // Última cuota: se paga el día de asistencia a la consulta
                 $fechaVenc = date('Y-m-d', strtotime($fechaCita));
@@ -126,43 +129,17 @@ class CuentasPorCobrarController {
                 $fechaVenc  = date('Y-m-d', strtotime($fechaCredito . " +{$offsetDias} days"));
             }
 
-            $pagadoEsta = 0.00;
-            if ($abonadoRest > 0) {
-                $pagadoEsta  = min($montoCuota, $abonadoRest);
-                $abonadoRest = round($abonadoRest - $pagadoEsta, 2);
-            }
-            $saldoEsta = round(max(0.0, $montoCuota - $pagadoEsta), 2);
-
-            if ($saldoEsta <= 0.009) {
-                $estadoCuota = 'pagada';
-                $fechaPago   = $fechaCredito;
-                $pagadasCount++;
-            } else {
-                $estadoCuota = $pagadoEsta > 0 ? 'parcial' : 'pendiente';
-                $fechaPago   = null;
-                if (!$encontroProxima) {
-                    $proximaFechaVenc = $fechaVenc;
-                    $encontroProxima  = true;
-                }
-            }
-
-            if ($i === $numCuotas && !$encontroProxima) {
-                $proximaFechaVenc = $fechaVenc;
-            }
-
             $cuotasGeneradas[] = [
                 'numero_cuota'      => $i,
                 'total_cuotas'      => $numCuotas,
                 'fecha_vencimiento' => $fechaVenc,
                 'monto_cuota_usd'   => $montoCuota,
-                'monto_pagado_usd'  => $pagadoEsta,
-                'saldo_cuota_usd'   => $saldoEsta,
-                'estado'            => $estadoCuota,
-                'fecha_pago'        => $fechaPago,
+                'monto_pagado_usd'  => 0.00,
+                'saldo_cuota_usd'   => $montoCuota,
+                'estado'            => 'pendiente',
+                'fecha_pago'        => null,
             ];
         }
-
-        $estadoCab = ($saldoUsd <= 0.009) ? 'saldada' : ($haberInicial > 0 ? 'parcial' : 'pendiente');
 
         $insCab = $pdo->prepare("
             INSERT INTO gm_cuentas_por_cobrar
@@ -171,8 +148,8 @@ class CuentasPorCobrarController {
              frecuencia_cuotas, debe_usd, haber_usd, saldo_usd, estado)
             VALUES
             (:titular, :deudor, :cita, :serv, :origen, :desc,
-             :fcred, :fvenc, :ccuotas, :cpag,
-             :frec, :debe, :haber, :saldo, :estado)
+             :fcred, :fvenc, :ccuotas, 0,
+             :frec, :debe, :haber, :saldo, 'pendiente')
         ");
         $insCab->execute([
             ':titular' => $titularId,
@@ -184,12 +161,10 @@ class CuentasPorCobrarController {
             ':fcred'   => $fechaCredito,
             ':fvenc'   => $proximaFechaVenc,
             ':ccuotas' => $numCuotas,
-            ':cpag'    => $pagadasCount,
             ':frec'    => $frecuencia,
             ':debe'    => $debeUsd,
             ':haber'   => $haberInicial,
             ':saldo'   => $saldoUsd,
-            ':estado'  => $estadoCab,
         ]);
 
         $cuentaId = (int)$pdo->lastInsertId();
@@ -240,7 +215,6 @@ class CuentasPorCobrarController {
             $cuentaId  = (int)$cxc['id'];
             $numUltima = max(1, (int)$cxc['cantidad_cuotas']);
 
-            // Actualizar la última cuota si aún no ha sido pagada
             $updUlt = $pdo->prepare("
                 UPDATE gm_cuentas_por_cobrar_cuotas
                 SET fecha_vencimiento = :fvenc
@@ -254,7 +228,6 @@ class CuentasPorCobrarController {
                 ':num'   => $numUltima,
             ]);
 
-            // Recalcular la próxima fecha de vencimiento de la cabecera
             $stmtProx = $pdo->prepare("
                 SELECT fecha_vencimiento
                 FROM gm_cuentas_por_cobrar_cuotas
@@ -270,6 +243,93 @@ class CuentasPorCobrarController {
                     ->execute([':fv' => $proxVenc, ':id' => $cuentaId]);
             }
         }
+    }
+
+    /**
+     * Consolida todas las transacciones del Libro Diario (gm_finanzas) vinculadas a un mismo
+     * servicio financiado (cuenta_cobrar_id) para emitir una sola factura en Bolívares (Bs)
+     * reflejando cada cuota dentro de la factura y sumando el total en Bs.
+     */
+    public static function obtenerDetalleFacturacionConsolidada(PDO $pdo, int $finanzaId): array {
+        $stmtFin = $pdo->prepare("SELECT * FROM gm_finanzas WHERE id = :id LIMIT 1");
+        $stmtFin->execute([':id' => $finanzaId]);
+        $mov = $stmtFin->fetch(PDO::FETCH_ASSOC);
+
+        if (!$mov) {
+            return [
+                'es_financiado' => false,
+                'habilitado'    => false,
+                'mensaje'       => 'Registro financiero no encontrado.',
+            ];
+        }
+
+        $cuentaId = !empty($mov['cuenta_cobrar_id']) ? (int)$mov['cuenta_cobrar_id'] : 0;
+        if ($cuentaId <= 0) {
+            // Transacción ordinaria de contado (1 solo movimiento)
+            return [
+                'es_financiado'    => false,
+                'habilitado'       => true,
+                'cuenta_cobrar_id' => null,
+                'finanza_ids'      => [$finanzaId],
+                'items'            => [$mov],
+                'total_usd'        => round((float)$mov['debe'], 2),
+                'total_bs'         => round((float)($mov['debe_bs'] ?? 0), 2),
+            ];
+        }
+
+        $stmtCxc = $pdo->prepare("SELECT * FROM gm_cuentas_por_cobrar WHERE id = :cid LIMIT 1");
+        $stmtCxc->execute([':cid' => $cuentaId]);
+        $cuenta = $stmtCxc->fetch(PDO::FETCH_ASSOC);
+
+        if ($cuenta && round((float)$cuenta['saldo_usd'], 2) > 0.009) {
+            return [
+                'es_financiado'    => true,
+                'habilitado'       => false,
+                'cuenta_cobrar_id' => $cuentaId,
+                'mensaje'          => 'No se puede facturar aún: el servicio financiado tiene cuotas pendientes por cobrar ($' . number_format((float)$cuenta['saldo_usd'], 2) . ').',
+            ];
+        }
+
+        $stmtItems = $pdo->prepare("
+            SELECT f.*,
+                   pc.cuota_numero,
+                   pc.total_cuotas,
+                   pc.metodo_pago,
+                   pc.referencia,
+                   pc.fecha_pago AS fecha_pago_cuota
+            FROM gm_finanzas f
+            LEFT JOIN gm_pagos_cuotas pc ON pc.finanza_id = f.id
+            WHERE f.cuenta_cobrar_id = :cid
+              AND f.debe > 0
+            ORDER BY COALESCE(pc.cuota_numero, 999) ASC, f.fecha ASC, f.id ASC
+        ");
+        $stmtItems->execute([':cid' => $cuentaId]);
+        $items = $stmtItems->fetchAll(PDO::FETCH_ASSOC);
+
+        if (empty($items)) {
+            $items = [$mov];
+        }
+
+        $finanzaIds = [];
+        $totalUsd   = 0.00;
+        $totalBs    = 0.00;
+
+        foreach ($items as $it) {
+            $finanzaIds[] = (int)$it['id'];
+            $totalUsd += round((float)$it['debe'], 2);
+            $totalBs  += round((float)($it['debe_bs'] ?? 0), 2);
+        }
+
+        return [
+            'es_financiado'    => true,
+            'habilitado'       => true,
+            'cuenta_cobrar_id' => $cuentaId,
+            'cuenta'           => $cuenta,
+            'finanza_ids'      => $finanzaIds,
+            'items'            => $items,
+            'total_usd'        => round($totalUsd, 2),
+            'total_bs'         => round($totalBs, 2),
+        ];
     }
 
     /**
@@ -470,7 +530,7 @@ class CuentasPorCobrarController {
             }
 
             $etiqueta = ($num === 1)
-                ? "Cuota 1 de {$tot} (Inicial)"
+                ? "Cuota 1 de {$tot} (Hoy antes de finalizar el día)"
                 : (($num === $tot && $tot > 1) ? "Cuota {$num} de {$tot} (Día de consulta)" : "Cuota {$num} de {$tot}");
 
             $cronograma[] = [
