@@ -81,6 +81,7 @@ if (file_exists(__DIR__ . '/../src/Controllers/CitaFinanciamientoService.php')) 
 }
 require_once __DIR__ . '/../src/Controllers/CitaController.php';
 require_once __DIR__ . '/../src/Controllers/HistoriaController.php';
+require_once __DIR__ . '/../src/Controllers/AudioController.php';
 require_once __DIR__ . '/../src/Controllers/ArchivoController.php';
 if (file_exists(__DIR__ . '/../src/Controllers/PresupuestoController.php')) {
     require_once __DIR__ . '/../src/Controllers/PresupuestoController.php';
@@ -100,6 +101,7 @@ use App\Controllers\AuthController;
 use App\Controllers\CalendarioController;
 use App\Controllers\CitaController;
 use App\Controllers\HistoriaController;
+use App\Controllers\AudioController;
 use App\Controllers\ArchivoController;
 use App\Controllers\FinanzaServicioController;
 use App\Controllers\PresupuestoController;
@@ -190,6 +192,7 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/historias",
             "PUT /api/historias",
             "GET /api/historias/pdf",
+            "POST /api/transcribir-audio",
             "GET /validar-informe",
             "PUT /api/examenes",
             "GET /api/archivo",
@@ -377,6 +380,9 @@ if ($uri === '/' || $uri === '/api') {
     } else {
         ArchivoController::actualizarHistoria($input);
     }
+
+} elseif ($uri === '/api/transcribir-audio' && $method === 'POST') {
+    AudioController::transcribir($input);
 
 } elseif ($uri === '/api/examenes' && $method === 'PUT') {
     HistoriaController::actualizarExamen($input);
