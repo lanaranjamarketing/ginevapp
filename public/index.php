@@ -9,7 +9,7 @@ $origin = $_SERVER['HTTP_ORIGIN'] ?? '*';
 header("Access-Control-Allow-Origin: " . ($origin !== '' ? $origin : '*'));
 header("Vary: Origin");
 header("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Requested-With, apikey");
+header("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, X-Requested-With, apikey, X-Client-UUID, X-Idempotency-Key");
 header("Access-Control-Max-Age: 86400");
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
@@ -23,6 +23,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
 header("Content-Type: application/json; charset=utf-8");
 
 set_exception_handler(function ($e) {
+    if (class_exists(\App\Services\IdempotencyService::class)) {
+        \App\Services\IdempotencyService::liberarLlaveActual();
+    }
     if (ob_get_length()) {
         ob_clean();
     }
@@ -37,6 +40,9 @@ set_exception_handler(function ($e) {
 register_shutdown_function(function () {
     $error = error_get_last();
     if ($error !== null && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+        if (class_exists(\App\Services\IdempotencyService::class)) {
+            \App\Services\IdempotencyService::liberarLlaveActual();
+        }
         if (ob_get_length()) {
             ob_clean();
         }
@@ -51,6 +57,7 @@ register_shutdown_function(function () {
 
 require_once __DIR__ . '/../src/Config/Database.php';
 require_once __DIR__ . '/../src/Services/MailerService.php';
+require_once __DIR__ . '/../src/Services/IdempotencyService.php';
 require_once __DIR__ . '/../src/Documentos/InformeMedicoPdfGenerator.php';
 require_once __DIR__ . '/../src/Documentos/ValidadorInformePublico.php';
 require_once __DIR__ . '/../src/Documentos/FacturaPdfGenerator.php';
@@ -84,6 +91,7 @@ require_once __DIR__ . '/../src/Controllers/BiolinkController.php';
 require_once __DIR__ . '/../src/Controllers/RegistroMedicoPublicoController.php';
 require_once __DIR__ . '/../src/Controllers/MasterAdminController.php';
 
+use App\Services\IdempotencyService;
 use App\Controllers\FirmaMedicoController;
 use App\Controllers\CatalogoController;
 use App\Controllers\PacienteController;
@@ -137,6 +145,9 @@ $method = $_SERVER['REQUEST_METHOD'];
 $rawBody = file_get_contents('php://input');
 $decodedBody = json_decode($rawBody, true);
 $input = is_array($decodedBody) ? $decodedBody : $_POST;
+
+// Interceptar peticiones de escritura con client_uuid para garantizar idempotencia offline-first
+IdempotencyService::interceptar($method, $uri, $input);
 
 if ($uri === '/' || $uri === '/api') {
     echo json_encode([

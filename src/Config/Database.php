@@ -10,6 +10,7 @@ class Database {
     private static bool $collationsNormalizadas = false;
     private static bool $esquemaCitasVerificado = false;
     private static bool $esquemaFinanciamientoVerificado = false;
+    private static bool $esquemaIdempotenciaVerificado = false;
 
     public static function conectar(): PDO {
         if (self::$pdo instanceof PDO) {
@@ -47,6 +48,11 @@ class Database {
             if (!self::$esquemaFinanciamientoVerificado) {
                 self::$esquemaFinanciamientoVerificado = true;
                 self::verificarEsquemaFinanciamientoYCobros($pdo);
+            }
+
+            if (!self::$esquemaIdempotenciaVerificado) {
+                self::$esquemaIdempotenciaVerificado = true;
+                self::verificarEsquemaIdempotencia($pdo);
             }
 
             self::$pdo = $pdo;
@@ -286,15 +292,15 @@ class Database {
                 ");
 
                 foreach ($pendientesMigrar as $cab) {
-                    $cuentaId   = intval($cab['id']);
-                    $titularId  = intval($cab['titular_id']);
-                    $deudorId   = intval($cab['deudor_id']);
-                    $numCuotas  = max(1, intval($cab['cantidad_cuotas'] ?? 1));
-                    $debeUsd    = round(floatval($cab['debe_usd']), 2);
+                    $cuentaId    = intval($cab['id']);
+                    $titularId   = intval($cab['titular_id']);
+                    $deudorId    = intval($cab['deudor_id']);
+                    $numCuotas   = max(1, intval($cab['cantidad_cuotas'] ?? 1));
+                    $debeUsd     = round(floatval($cab['debe_usd']), 2);
                     $abonadoRest = round(floatval($cab['haber_usd']), 2);
-                    $fechaBase  = !empty($cab['fecha_credito']) ? $cab['fecha_credito'] : date('Y-m-d');
-                    $diasPaso   = self::intervaloDiasFrecuencia((string)($cab['frecuencia_cuotas'] ?? 'semanal'));
-                    $cuotaBase  = round($debeUsd / $numCuotas, 2);
+                    $fechaBase   = !empty($cab['fecha_credito']) ? $cab['fecha_credito'] : date('Y-m-d');
+                    $diasPaso    = self::intervaloDiasFrecuencia((string)($cab['frecuencia_cuotas'] ?? 'semanal'));
+                    $cuotaBase   = round($debeUsd / $numCuotas, 2);
 
                     $pagadasCount = 0;
                     $proximaFechaVenc = $fechaBase;
@@ -427,6 +433,29 @@ class Database {
             }
         } catch (Exception $e) {
             error_log("Aviso al verificar esquema de financiamiento y cuentas por cobrar: " . $e->getMessage());
+        }
+    }
+
+    private static function verificarEsquemaIdempotencia(PDO $pdo): void {
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `gm_idempotency_keys` (
+                    `id` bigint(20) NOT NULL AUTO_INCREMENT,
+                    `client_uuid` varchar(100) NOT NULL,
+                    `metodo` varchar(10) NOT NULL,
+                    `endpoint` varchar(255) NOT NULL,
+                    `estado` varchar(20) NOT NULL DEFAULT 'en_proceso',
+                    `http_code` int(4) NOT NULL DEFAULT 200,
+                    `response_body` longtext DEFAULT NULL,
+                    `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (`id`),
+                    UNIQUE KEY `uq_idempotency_req` (`client_uuid`, `metodo`, `endpoint`),
+                    INDEX `idx_idempotency_created` (`created_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            ");
+        } catch (Exception $e) {
+            error_log("Aviso al verificar tabla gm_idempotency_keys: " . $e->getMessage());
         }
     }
 }
