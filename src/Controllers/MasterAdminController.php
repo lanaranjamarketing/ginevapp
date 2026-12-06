@@ -40,6 +40,22 @@ class MasterAdminController
     }
 
     /**
+     * Enmascara una clave secreta para mostrarla de forma segura en el panel.
+     */
+    private static function enmascararClave(string $clave): string
+    {
+        $limpia = trim($clave);
+        if ($limpia === '') {
+            return '';
+        }
+        $len = strlen($limpia);
+        if ($len <= 8) {
+            return str_repeat('•', $len);
+        }
+        return substr($limpia, 0, 4) . '••••••••' . substr($limpia, -4);
+    }
+
+    /**
      * Asegura que existan las columnas/tablas necesarias incluso si no se ha corrido migrate.php.
      */
     private static function asegurarEstructura(PDO $pdo): void
@@ -398,7 +414,7 @@ class MasterAdminController
     }
 
     // =========================================================================
-    // 3. CONFIGURACIÓN GLOBAL (NOTIFICACIONES WHATSAPP/SMTP + PLANTILLAS HTML)
+    // 3. CONFIGURACIÓN GLOBAL (NOTIFICACIONES, TEMA, CLAVES DE IA)
     // =========================================================================
     public static function obtenerConfiguracion(): void
     {
@@ -409,8 +425,42 @@ class MasterAdminController
         $items = [];
         $mapa = [];
         while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $clave = $row['clave'];
+            $valor = (string)($row['valor'] ?? '');
+
+            if (in_array($clave, ['gemini_api_key', 'groq_api_key'], true)) {
+                $mapa[$clave . '_configurada'] = trim($valor) !== '';
+                $mapa[$clave . '_masked']      = self::enmascararClave($valor);
+                $mapa[$clave]                  = self::enmascararClave($valor);
+                $row['valor']                  = self::enmascararClave($valor);
+            } else {
+                $mapa[$clave] = $valor;
+            }
+
             $items[] = $row;
-            $mapa[$row['clave']] = $row['valor'];
+        }
+
+        // Valores por defecto para IA si aún no existen en BD
+        if (!isset($mapa['gemini_api_key_configurada'])) {
+            $envGem = trim((string)(getenv('GEMINI_API_KEY') ?: ''));
+            $mapa['gemini_api_key_configurada'] = $envGem !== '';
+            $mapa['gemini_api_key_masked']      = self::enmascararClave($envGem);
+            $mapa['gemini_api_key']             = self::enmascararClave($envGem);
+        }
+        if (!isset($mapa['groq_api_key_configurada'])) {
+            $envGroq = trim((string)(getenv('GROQ_API_KEY') ?: ''));
+            $mapa['groq_api_key_configurada'] = $envGroq !== '';
+            $mapa['groq_api_key_masked']      = self::enmascararClave($envGroq);
+            $mapa['groq_api_key']             = self::enmascararClave($envGroq);
+        }
+        if (empty($mapa['gemini_modelo'])) {
+            $mapa['gemini_modelo'] = 'gemini-2.5-flash';
+        }
+        if (empty($mapa['groq_modelo'])) {
+            $mapa['groq_modelo'] = 'whisper-large-v3-turbo';
+        }
+        if (!isset($mapa['ia_refinamiento_activo']) || $mapa['ia_refinamiento_activo'] === '') {
+            $mapa['ia_refinamiento_activo'] = '1';
         }
 
         $plantillasDefecto = MailerService::plantillasHtmlDefecto();
@@ -424,10 +474,10 @@ class MasterAdminController
         }
 
         echo json_encode([
-            'status'             => 'success',
-            'configuracion'      => $mapa,
-            'plantillas_meta'    => $plantillasDefecto,
-            'detalle'            => $items,
+            'status'          => 'success',
+            'configuracion'   => $mapa,
+            'plantillas_meta' => $plantillasDefecto,
+            'detalle'         => $items,
         ], JSON_UNESCAPED_UNICODE);
     }
 
@@ -481,6 +531,178 @@ class MasterAdminController
             'status'       => 'success',
             'mensaje'      => "Configuración de correo y plantillas guardada ($actualizados parámetros).",
             'actualizados' => $actualizados,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function guardarClavesIa(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $stmt = $pdo->prepare("
+            INSERT INTO gm_configuracion (clave, valor, descripcion)
+            VALUES (:clave, :valor, :descripcion)
+            ON DUPLICATE KEY UPDATE valor = VALUES(valor)
+        ");
+
+        $actualizados = 0;
+
+        // 1. Claves secretas: solo se actualizan si vienen nuevas y NO enmascaradas
+        $secretas = [
+            'gemini_api_key' => 'API Key de Google Gemini para refinamiento y redacción clínica',
+            'groq_api_key'   => 'API Key de Groq para transcripción de voz médica (Whisper)',
+        ];
+
+        foreach ($secretas as $clave => $desc) {
+            if (array_key_exists($clave, $input)) {
+                $val = trim((string)$input[$clave]);
+                // Si el usuario dejó el placeholder enmascarado o vacío, no sobrescribir
+                if ($val !== '' && strpos($val, '••••') === false && strpos($val, '***') === false) {
+                    $stmt->execute([
+                        ':clave'       => $clave,
+                        ':valor'       => $val,
+                        ':descripcion' => $desc,
+                    ]);
+                    $actualizados++;
+                } elseif (!empty($input['limpiar_' . $clave])) {
+                    $stmt->execute([
+                        ':clave'       => $clave,
+                        ':valor'       => '',
+                        ':descripcion' => $desc,
+                    ]);
+                    $actualizados++;
+                }
+            }
+        }
+
+        // 2. Parámetros no secretos de IA
+        $parametros = [
+            'gemini_modelo'          => 'Modelo activo de Google Gemini (ej. gemini-2.5-flash)',
+            'groq_modelo'            => 'Modelo activo de transcripción Groq (ej. whisper-large-v3-turbo)',
+            'ia_refinamiento_activo' => 'Activa o desactiva el refinamiento clínico automático con Gemini (1/0)',
+        ];
+
+        foreach ($parametros as $clave => $desc) {
+            if (array_key_exists($clave, $input)) {
+                $stmt->execute([
+                    ':clave'       => $clave,
+                    ':valor'       => trim((string)$input[$clave]),
+                    ':descripcion' => $desc,
+                ]);
+                $actualizados++;
+            }
+        }
+
+        // Leer estado final para devolver enmascarado al frontend
+        $stmtGet = $pdo->query("SELECT clave, valor FROM gm_configuracion WHERE clave IN ('gemini_api_key', 'groq_api_key')");
+        $keysBd = ['gemini_api_key' => '', 'groq_api_key' => ''];
+        while ($r = $stmtGet->fetch(PDO::FETCH_ASSOC)) {
+            $keysBd[$r['clave']] = (string)($r['valor'] ?? '');
+        }
+
+        echo json_encode([
+            'status'                     => 'success',
+            'mensaje'                    => "Credenciales y parámetros de IA guardados correctamente ($actualizados cambios).",
+            'actualizados'               => $actualizados,
+            'gemini_api_key_configurada' => trim($keysBd['gemini_api_key']) !== '',
+            'gemini_api_key_masked'      => self::enmascararClave($keysBd['gemini_api_key']),
+            'groq_api_key_configurada'   => trim($keysBd['groq_api_key']) !== '',
+            'groq_api_key_masked'        => self::enmascararClave($keysBd['groq_api_key']),
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function probarClavesIa(array $input): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo, $input);
+
+        $stmt = $pdo->query("SELECT clave, valor FROM gm_configuracion WHERE clave IN ('gemini_api_key', 'groq_api_key', 'gemini_modelo')");
+        $cfg = [];
+        while ($r = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $cfg[$r['clave']] = trim((string)($r['valor'] ?? ''));
+        }
+
+        $geminiInput = trim((string)($input['gemini_api_key'] ?? ''));
+        $geminiKey = ($geminiInput !== '' && strpos($geminiInput, '••••') === false)
+            ? $geminiInput
+            : ($cfg['gemini_api_key'] ?: trim((string)(getenv('GEMINI_API_KEY') ?: '')));
+
+        $groqInput = trim((string)($input['groq_api_key'] ?? ''));
+        $groqKey = ($groqInput !== '' && strpos($groqInput, '••••') === false)
+            ? $groqInput
+            : ($cfg['groq_api_key'] ?: trim((string)(getenv('GROQ_API_KEY') ?: '')));
+
+        $geminiModelo = trim((string)($input['gemini_modelo'] ?? $cfg['gemini_modelo'] ?? 'gemini-2.5-flash'));
+        if ($geminiModelo === '') {
+            $geminiModelo = 'gemini-2.5-flash';
+        }
+
+        $resultados = [];
+
+        // Probar Google Gemini
+        if ($geminiKey === '') {
+            $resultados['gemini'] = ['ok' => false, 'detalle' => 'Clave no configurada'];
+        } else {
+            $urlGem = 'https://generativelanguage.googleapis.com/v1beta/models/' . rawurlencode($geminiModelo) . ':generateContent?key=' . rawurlencode($geminiKey);
+            $ch = curl_init($urlGem);
+            curl_setopt_array($ch, [
+                CURLOPT_POST           => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT        => 15,
+                CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+                CURLOPT_POSTFIELDS     => json_encode([
+                    'contents' => [
+                        ['parts' => [['text' => 'Responde únicamente: OK']]]
+                    ],
+                    'generationConfig' => ['maxOutputTokens' => 10],
+                ]),
+            ]);
+            $resp = curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err  = curl_error($ch);
+            curl_close($ch);
+
+            if ($err === '' && $code >= 200 && $code < 300) {
+                $resultados['gemini'] = ['ok' => true, 'detalle' => "Conectado ($geminiModelo)"];
+            } else {
+                $jsonErr = json_decode((string)$resp, true);
+                $msgErr = $jsonErr['error']['message'] ?? ($err ?: "HTTP $code");
+                $resultados['gemini'] = ['ok' => false, 'detalle' => $msgErr];
+            }
+        }
+
+        // Probar Groq
+        if ($groqKey === '') {
+            $resultados['groq'] = ['ok' => false, 'detalle' => 'Clave no configurada'];
+        } else {
+            $ch = curl_init('https://api.groq.com/openai/v1/models');
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT        => 15,
+                CURLOPT_HTTPHEADER     => [
+                    'Authorization: Bearer ' . $groqKey,
+                    'Content-Type: application/json',
+                ],
+            ]);
+            $resp = curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $err  = curl_error($ch);
+            curl_close($ch);
+
+            if ($err === '' && $code >= 200 && $code < 300) {
+                $resultados['groq'] = ['ok' => true, 'detalle' => 'Conectado (API Groq activa)'];
+            } else {
+                $jsonErr = json_decode((string)$resp, true);
+                $msgErr = $jsonErr['error']['message'] ?? ($err ?: "HTTP $code");
+                $resultados['groq'] = ['ok' => false, 'detalle' => $msgErr];
+            }
+        }
+
+        $algunaOk = (!empty($resultados['gemini']['ok']) || !empty($resultados['groq']['ok']));
+        echo json_encode([
+            'status'     => $algunaOk ? 'success' : 'error',
+            'mensaje'    => 'Gemini: ' . $resultados['gemini']['detalle'] . ' | Groq: ' . $resultados['groq']['detalle'],
+            'resultados' => $resultados,
         ], JSON_UNESCAPED_UNICODE);
     }
 

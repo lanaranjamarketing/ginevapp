@@ -244,6 +244,8 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/master/notificaciones",
             "POST /api/master/notificaciones/test-whatsapp",
             "POST /api/master/notificaciones/test-email",
+            "POST /api/master/ia",
+            "POST /api/master/ia/probar",
             "POST /api/master/tema",
             "GET /api/master/planes",
             "POST /api/master/planes",
@@ -586,6 +588,12 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/master/notificaciones/test-email' && $method === 'POST') {
     MasterAdminController::probarEmail($input);
+
+} elseif ($uri === '/api/master/ia' && $method === 'POST') {
+    MasterAdminController::guardarClavesIa($input);
+
+} elseif ($uri === '/api/master/ia/probar' && $method === 'POST') {
+    MasterAdminController::probarClavesIa($input);
 
 } elseif ($uri === '/api/master/tema' && $method === 'POST') {
     MasterAdminController::guardarTema($input);
