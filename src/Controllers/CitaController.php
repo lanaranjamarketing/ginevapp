@@ -42,7 +42,7 @@ class CitaController {
 
             $whereSql = !empty($where) ? ('WHERE ' . implode(' AND ', $where)) : '';
 
-            // Detectar columnas reales de gm_estatus_cita para evitar Unknown column 'e.color'
+            // Detectar columnas reales de gm_estatus_cita
             $joinEstatus   = "";
             $selectEstatus = ", c.estado_cita AS estado_nombre, '#C2186B' AS estado_color";
             try {
@@ -61,55 +61,7 @@ class CitaController {
                 }
             } catch (Exception $e) {}
 
-            // Verificar existencia de gm_historias_medicas y sus columnas disponibles
-            $selectHistoria = ", NULL AS historia_id, NULL AS diagnostico, NULL AS tratamiento, NULL AS historia_notas, NULL AS url_informe_pdf";
-            $joinHistoria   = "";
-            try {
-                $colsHist = $pdo->query("SHOW COLUMNS FROM gm_historias_medicas")->fetchAll(PDO::FETCH_COLUMN);
-                if (!empty($colsHist)) {
-                    $tieneCitaId = in_array('cita_id', $colsHist, true);
-                    $tieneUrlPdf = in_array('url_informe_pdf', $colsHist, true);
-                    $tienePdfPath = in_array('pdf_path', $colsHist, true);
-                    $tieneTratamiento = in_array('tratamiento', $colsHist, true);
-                    $tieneNotas = in_array('notas', $colsHist, true);
-
-                    $exprPdf = "NULL";
-                    if ($tieneUrlPdf && $tienePdfPath) {
-                        $exprPdf = "COALESCE(NULLIF(h.url_informe_pdf, ''), NULLIF(h.pdf_path, ''))";
-                    } elseif ($tieneUrlPdf) {
-                        $exprPdf = "NULLIF(h.url_informe_pdf, '')";
-                    } elseif ($tienePdfPath) {
-                        $exprPdf = "NULLIF(h.pdf_path, '')";
-                    }
-
-                    $exprTrat = $tieneTratamiento ? "h.tratamiento" : "NULL";
-                    $exprNotas = $tieneNotas ? "h.notas" : "NULL";
-
-                    $condMatchHist = $tieneCitaId
-                        ? "(h2.cita_id = c.id OR (h2.cita_id IS NULL AND h2.paciente_id = c.paciente_id AND h2.medico_id = c.medico_id AND DATE(h2.fecha_registro) = c.fecha_cita))"
-                        : "(h2.paciente_id = c.paciente_id AND h2.medico_id = c.medico_id AND DATE(h2.fecha_registro) = c.fecha_cita)";
-
-                    $orderMatchHist = $tieneCitaId
-                        ? "ORDER BY CASE WHEN h2.cita_id = c.id THEN 0 ELSE 1 END ASC, h2.id DESC"
-                        : "ORDER BY h2.id DESC";
-
-                    $selectHistoria = ",
-                           h.id AS historia_id,
-                           h.diagnostico AS diagnostico,
-                           $exprTrat AS tratamiento,
-                           $exprNotas AS historia_notas,
-                           $exprPdf AS url_informe_pdf";
-
-                    $joinHistoria = "LEFT JOIN gm_historias_medicas h ON h.id = (
-                        SELECT h2.id
-                        FROM gm_historias_medicas h2
-                        WHERE $condMatchHist
-                        $orderMatchHist
-                        LIMIT 1
-                    )";
-                }
-            } catch (Exception $e) {}
-
+            // JOIN directo por cita_id con la última historia asociada a cada cita (compatible con MySQL/MariaDB)
             $sql = "SELECT c.*,
                            p.nombre AS paciente_nombre,
                            p.segundo_nombre AS paciente_segundo_nombre,
@@ -130,8 +82,12 @@ class CitaController {
                            COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad,
                            COALESCE(ta.tiempo, 0) AS duracion_segundos,
                            ta.inicio AS inicio_atencion,
-                           ta.fin AS fin_atencion
-                           $selectHistoria
+                           ta.fin AS fin_atencion,
+                           h.id AS historia_id,
+                           h.diagnostico AS diagnostico,
+                           h.tratamiento AS tratamiento,
+                           h.notas AS historia_notas,
+                           COALESCE(NULLIF(h.url_informe_pdf, ''), NULLIF(h.pdf_path, '')) AS url_informe_pdf
                            $selectEstatus
                     FROM gm_citas c
                     LEFT JOIN gm_usuarios_extendidos p ON p.user_id = c.paciente_id
@@ -145,7 +101,16 @@ class CitaController {
                             GROUP BY cita_id
                         ) t2 ON t1.id = t2.max_id
                     ) ta ON ta.cita_id = c.id
-                    $joinHistoria
+                    LEFT JOIN (
+                        SELECT h1.*
+                        FROM gm_historias_medicas h1
+                        INNER JOIN (
+                            SELECT cita_id, MAX(id) AS max_id
+                            FROM gm_historias_medicas
+                            WHERE cita_id IS NOT NULL AND cita_id > 0
+                            GROUP BY cita_id
+                        ) h2 ON h1.id = h2.max_id
+                    ) h ON h.cita_id = c.id
                     $joinEstatus
                     $whereSql
                     ORDER BY
@@ -165,28 +130,39 @@ class CitaController {
             $stmt->execute($params);
             $citas = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-            // Preparar consulta de exámenes asociados si la tabla existe
-            $stmtExamenes = null;
-            try {
-                $checkExamTable = $pdo->query("SHOW TABLES LIKE 'gm_historias_examenes'")->fetchColumn();
-                if ($checkExamTable) {
-                    $stmtExamenes = $pdo->prepare("
-                        SELECT id,
-                               historia_id,
-                               tipo_examen AS nombre,
-                               tipo_examen,
-                               descripcion_solicitud,
-                               resultado,
-                               COALESCE(NULLIF(estado_examen, ''), 'Pendiente') AS estatus,
-                               estado_examen,
-                               archivo_adjunto_url AS archivo_url,
-                               archivo_adjunto_url
-                        FROM gm_historias_examenes
-                        WHERE historia_id = :hid
-                        ORDER BY id ASC
-                    ");
+            // Recolectar todos los historia_id encontrados para traer sus exámenes en bloque
+            $historiasIds = [];
+            foreach ($citas as $rowCita) {
+                $hid = (int)($rowCita['historia_id'] ?? 0);
+                if ($hid > 0) {
+                    $historiasIds[$hid] = $hid;
                 }
-            } catch (Exception $e) {}
+            }
+
+            $examenesPorHistoria = [];
+            if (!empty($historiasIds)) {
+                $placeholders = implode(',', array_fill(0, count($historiasIds), '?'));
+                $stmtEx = $pdo->prepare("
+                    SELECT id,
+                           historia_id,
+                           tipo_examen AS nombre,
+                           tipo_examen,
+                           descripcion_solicitud,
+                           resultado,
+                           COALESCE(NULLIF(estado_examen, ''), 'Pendiente') AS estatus,
+                           estado_examen,
+                           archivo_adjunto_url AS archivo_url,
+                           archivo_adjunto_url
+                    FROM gm_historias_examenes
+                    WHERE historia_id IN ($placeholders)
+                    ORDER BY id ASC
+                ");
+                $stmtEx->execute(array_values($historiasIds));
+                while ($exRow = $stmtEx->fetch(PDO::FETCH_ASSOC)) {
+                    $hKey = (int)$exRow['historia_id'];
+                    $examenesPorHistoria[$hKey][] = $exRow;
+                }
+            }
 
             foreach ($citas as &$cita) {
                 $cita['tiene_financiamiento'] = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $cita);
@@ -201,7 +177,6 @@ class CitaController {
                 $cita['duracion_segundos']   = $durSeg;
                 $cita['duracion_formateada'] = CitaColaCheckInService::formatearDuracionSegundos($durSeg);
 
-                // Resolver URL del informe generado y exámenes asociados
                 $historiaId = (int)($cita['historia_id'] ?? 0);
                 if ($historiaId > 0) {
                     $urlPdf = trim((string)($cita['url_informe_pdf'] ?? ''));
@@ -210,13 +185,7 @@ class CitaController {
                     }
                     $cita['url_informe_pdf'] = $urlPdf;
                     $cita['pdf_url']         = $urlPdf;
-
-                    if ($stmtExamenes !== null) {
-                        $stmtExamenes->execute([':hid' => $historiaId]);
-                        $cita['examenes'] = $stmtExamenes->fetchAll(PDO::FETCH_ASSOC);
-                    } else {
-                        $cita['examenes'] = [];
-                    }
+                    $cita['examenes']        = $examenesPorHistoria[$historiaId] ?? [];
                 } else {
                     $cita['url_informe_pdf'] = null;
                     $cita['pdf_url']         = null;
