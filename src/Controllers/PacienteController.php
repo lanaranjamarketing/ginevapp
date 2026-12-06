@@ -12,17 +12,57 @@ class PacienteController {
      */
     private static function columnaExiste(PDO $pdo, string $tabla, string $columna): bool {
         try {
-            $stmt = $pdo->prepare("SHOW COLUMNS FROM `$tabla` LIKE :col");
-            $stmt->execute([':col' => $columna]);
-            return (bool)$stmt->fetch(PDO::FETCH_ASSOC);
+            $stmt = $pdo->query("SHOW COLUMNS FROM `$tabla`");
+            if (!$stmt) return false;
+            $cols = $stmt->fetchAll(PDO::FETCH_COLUMN, 0);
+            return in_array($columna, $cols, true);
         } catch (Exception $e) {
             return false;
         }
     }
 
     /**
+     * Asegura que la tabla gm_medico_meta exista para vincular pacientes creados manualmente por el médico
+     */
+    private static function asegurarTablaMeta(PDO $pdo): void {
+        try {
+            $pdo->exec("CREATE TABLE IF NOT EXISTS gm_medico_meta (
+                id MEDIUMINT(9) NOT NULL AUTO_INCREMENT,
+                medico_id BIGINT(20) NOT NULL,
+                meta_key VARCHAR(150) NOT NULL,
+                meta_value LONGTEXT DEFAULT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_medico_meta (medico_id, meta_key)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;");
+        } catch (Exception $e) {
+            // Silencioso si ya existe
+        }
+    }
+
+    /**
+     * Vincula un paciente con un médico en gm_medico_meta
+     */
+    private static function vincularPacienteConMedico(PDO $pdo, int $medicoId, int $pacienteUserId): void {
+        if ($medicoId <= 0 || $pacienteUserId <= 0) return;
+        self::asegurarTablaMeta($pdo);
+        try {
+            $metaKey = 'paciente_vinculado_' . $pacienteUserId;
+            $stmt = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value)
+                VALUES (:med, :mkey, '1')
+                ON DUPLICATE KEY UPDATE meta_value = '1'");
+            $stmt->execute([
+                ':med'  => $medicoId,
+                ':mkey' => $metaKey,
+            ]);
+        } catch (Exception $e) {
+            // No interrumpir el flujo principal si falla el meta
+        }
+    }
+
+    /**
      * GET /api/pacientes?medico_id=X&search=&orden=apellido_asc&limit=25&page=1
-     * Devuelve ÚNICAMENTE pacientes que tengan al menos 1 cita o 1 historia clínica con el médico logueado
+     * Devuelve pacientes vinculados al médico (por citas, historias médicas o registrados directamente por el médico)
      */
     public static function listarPacientes() {
         try {
@@ -39,16 +79,30 @@ class PacienteController {
                 return;
             }
 
+            self::asegurarTablaMeta($pdo);
+
+            $tieneSegNombre   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_nombre');
+            $tieneSegApellido = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_apellido');
+            $tieneCreadoPor   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'creado_por');
+
             $condicionesVinculo = [
                 "EXISTS (SELECT 1 FROM gm_citas ci WHERE ci.paciente_id = u.user_id AND ci.medico_id = :med_citas)",
-                "EXISTS (SELECT 1 FROM gm_historias_medicas hm WHERE hm.paciente_id = u.user_id AND hm.medico_id = :med_hist)"
+                "EXISTS (SELECT 1 FROM gm_historias_medicas hm WHERE hm.paciente_id = u.user_id AND hm.medico_id = :med_hist)",
+                "EXISTS (SELECT 1 FROM gm_medico_meta mm WHERE mm.medico_id = :med_meta AND mm.meta_key = CONCAT('paciente_vinculado_', u.user_id))"
             ];
+
             $params = [
                 ':med_citas' => $medicoId,
                 ':med_hist'  => $medicoId,
+                ':med_meta'  => $medicoId,
                 ':med_ult'   => $medicoId,
                 ':med_prox'  => $medicoId,
             ];
+
+            if ($tieneCreadoPor) {
+                $condicionesVinculo[] = "u.creado_por = :med_creador";
+                $params[':med_creador'] = $medicoId;
+            }
 
             $whereParts = ["(" . implode(" OR ", $condicionesVinculo) . ")"];
 
@@ -80,12 +134,17 @@ class PacienteController {
                     break;
             }
 
+            $selSegNom = $tieneSegNombre ? "u.segundo_nombre," : "'' AS segundo_nombre,";
+            $selSegApe = $tieneSegApellido ? "u.segundo_apellido," : "'' AS segundo_apellido,";
+
             $sqlBase = "SELECT DISTINCT
                             u.user_id,
                             u.tipo_identificacion,
                             u.cedula,
                             u.nombre,
+                            $selSegNom
                             u.apellido,
+                            $selSegApe
                             u.whatsapp,
                             u.email,
                             u.edad,
@@ -143,7 +202,7 @@ class PacienteController {
 
     /**
      * POST /api/pacientes
-     * Registra un paciente nuevo y lo asocia al médico
+     * Registra un paciente nuevo con rol_medico = 'gm_paciente' y lo vincula al médico
      */
     public static function crearPaciente($input = null) {
         try {
@@ -151,11 +210,13 @@ class PacienteController {
                 $input = json_decode(file_get_contents('php://input'), true) ?: [];
             }
 
-            $medicoId = (int)($input['medico_id'] ?? 0);
-            $nombre   = trim($input['nombre'] ?? '');
-            $apellido = trim($input['apellido'] ?? '');
-            $cedula   = trim($input['cedula'] ?? '');
-            $whatsapp = trim($input['whatsapp'] ?? '');
+            $medicoId        = (int)($input['medico_id'] ?? 0);
+            $nombre          = trim($input['nombre'] ?? '');
+            $segundoNombre   = trim($input['segundo_nombre'] ?? '');
+            $apellido        = trim($input['apellido'] ?? '');
+            $segundoApellido = trim($input['segundo_apellido'] ?? '');
+            $cedula          = trim($input['cedula'] ?? '');
+            $whatsapp        = trim($input['whatsapp'] ?? '');
 
             if ($medicoId <= 0 || empty($nombre) || empty($apellido) || empty($cedula)) {
                 http_response_code(400);
@@ -167,12 +228,16 @@ class PacienteController {
             }
 
             $pdo = Database::conectar();
-            $tieneCreadoPor = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'creado_por');
-            $colRol         = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'rol_medico') ? 'rol_medico' : 'rol';
+
+            $tieneCreadoPor   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'creado_por');
+            $tieneSegNombre   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_nombre');
+            $tieneSegApellido = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_apellido');
+            $tieneRolMedico   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'rol_medico');
+            $tieneRol         = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'rol');
 
             $tipoId   = trim($input['tipo_identificacion'] ?? 'V');
             $email    = trim($input['email'] ?? '');
-            $edad     = isset($input['edad']) && $input['edad'] !== '' ? (int)$input['edad'] : null;
+            $edad     = isset($input['edad']) && $input['edad'] !== '' && $input['edad'] !== null ? (int)$input['edad'] : 0;
             $fechaNac = !empty($input['fecha_nacimiento']) ? trim($input['fecha_nacimiento']) : null;
             $sexo     = trim($input['sexo'] ?? 'Femenino');
 
@@ -183,18 +248,16 @@ class PacienteController {
 
             if ($existente) {
                 $userId = (int)$existente['user_id'];
-                $sqlUpd = "UPDATE gm_usuarios_extendidos
-                    SET tipo_identificacion = :tipo_id,
-                        nombre = :nombre,
-                        apellido = :apellido,
-                        whatsapp = COALESCE(NULLIF(:whatsapp, ''), whatsapp),
-                        email = COALESCE(NULLIF(:email, ''), email),
-                        edad = COALESCE(:edad, edad),
-                        fecha_nacimiento = COALESCE(:fecha_nac, fecha_nacimiento),
-                        sexo = COALESCE(NULLIF(:sexo, ''), sexo)"
-                    . ($tieneCreadoPor ? ", creado_por = COALESCE(creado_por, :med_id)" : "") .
-                    " WHERE user_id = :uid";
-
+                $sets = [
+                    "tipo_identificacion = :tipo_id",
+                    "nombre = :nombre",
+                    "apellido = :apellido",
+                    "whatsapp = COALESCE(NULLIF(:whatsapp, ''), whatsapp)",
+                    "email = COALESCE(NULLIF(:email, ''), email)",
+                    "edad = CASE WHEN :edad > 0 THEN :edad2 ELSE edad END",
+                    "fecha_nacimiento = COALESCE(:fecha_nac, fecha_nacimiento)",
+                    "sexo = COALESCE(NULLIF(:sexo, ''), sexo)",
+                ];
                 $paramsUpd = [
                     ':tipo_id'   => $tipoId,
                     ':nombre'    => $nombre,
@@ -202,15 +265,29 @@ class PacienteController {
                     ':whatsapp'  => $whatsapp,
                     ':email'     => $email,
                     ':edad'      => $edad,
+                    ':edad2'     => $edad,
                     ':fecha_nac' => $fechaNac,
                     ':sexo'      => $sexo,
                     ':uid'       => $userId,
                 ];
+
+                if ($tieneSegNombre) {
+                    $sets[] = "segundo_nombre = COALESCE(NULLIF(:seg_nom, ''), segundo_nombre)";
+                    $paramsUpd[':seg_nom'] = $segundoNombre;
+                }
+                if ($tieneSegApellido) {
+                    $sets[] = "segundo_apellido = COALESCE(NULLIF(:seg_ape, ''), segundo_apellido)";
+                    $paramsUpd[':seg_ape'] = $segundoApellido;
+                }
                 if ($tieneCreadoPor) {
+                    $sets[] = "creado_por = COALESCE(creado_por, :med_id)";
                     $paramsUpd[':med_id'] = $medicoId;
                 }
 
+                $sqlUpd = "UPDATE gm_usuarios_extendidos SET " . implode(', ', $sets) . " WHERE user_id = :uid";
                 $pdo->prepare($sqlUpd)->execute($paramsUpd);
+
+                self::vincularPacienteConMedico($pdo, $medicoId, $userId);
 
                 echo json_encode([
                     "status"  => "success",
@@ -222,8 +299,30 @@ class PacienteController {
 
             $maxUser = (int)$pdo->query("SELECT COALESCE(MAX(user_id), 0) + 1 FROM gm_usuarios_extendidos")->fetchColumn();
 
-            $cols = "user_id, tipo_identificacion, cedula, nombre, apellido, whatsapp, email, edad, fecha_nacimiento, sexo, `$colRol`";
-            $vals = ":user_id, :tipo_id, :cedula, :nombre, :apellido, :whatsapp, :email, :edad, :fecha_nac, :sexo, 'paciente'";
+            $cols = [
+                'user_id',
+                'tipo_identificacion',
+                'cedula',
+                'nombre',
+                'apellido',
+                'whatsapp',
+                'email',
+                'edad',
+                'fecha_nacimiento',
+                'sexo',
+            ];
+            $vals = [
+                ':user_id',
+                ':tipo_id',
+                ':cedula',
+                ':nombre',
+                ':apellido',
+                ':whatsapp',
+                ':email',
+                ':edad',
+                ':fecha_nac',
+                ':sexo',
+            ];
             $paramsIns = [
                 ':user_id'   => $maxUser,
                 ':tipo_id'   => $tipoId,
@@ -237,14 +336,35 @@ class PacienteController {
                 ':sexo'      => $sexo,
             ];
 
+            if ($tieneSegNombre) {
+                $cols[] = 'segundo_nombre';
+                $vals[] = ':seg_nom';
+                $paramsIns[':seg_nom'] = $segundoNombre !== '' ? $segundoNombre : null;
+            }
+            if ($tieneSegApellido) {
+                $cols[] = 'segundo_apellido';
+                $vals[] = ':seg_ape';
+                $paramsIns[':seg_ape'] = $segundoApellido !== '' ? $segundoApellido : null;
+            }
+            if ($tieneRolMedico) {
+                $cols[] = 'rol_medico';
+                $vals[] = ':rol_medico';
+                $paramsIns[':rol_medico'] = 'gm_paciente';
+            } elseif ($tieneRol) {
+                $cols[] = 'rol';
+                $vals[] = ':rol';
+                $paramsIns[':rol'] = 'gm_paciente';
+            }
             if ($tieneCreadoPor) {
-                $cols .= ", creado_por";
-                $vals .= ", :creado_por";
+                $cols[] = 'creado_por';
+                $vals[] = ':creado_por';
                 $paramsIns[':creado_por'] = $medicoId;
             }
 
-            $sql = "INSERT INTO gm_usuarios_extendidos ($cols) VALUES ($vals)";
+            $sql = "INSERT INTO gm_usuarios_extendidos (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ")";
             $pdo->prepare($sql)->execute($paramsIns);
+
+            self::vincularPacienteConMedico($pdo, $medicoId, $maxUser);
 
             http_response_code(201);
             echo json_encode([
