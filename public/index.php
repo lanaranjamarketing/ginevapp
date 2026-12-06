@@ -163,6 +163,7 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/auth/verificar-otp",
             "POST /api/auth/registro-enviar-otp",
             "POST /api/auth/registro-completar",
+            "POST /api/publico/consultar-cedula",
             "GET /api/catalogos",
             "GET /api/configuracion/tema",
             "GET /api/publico/ubicaciones-permitidas",
@@ -274,6 +275,9 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/auth/registro-completar' && $method === 'POST') {
     AuthController::registroCompletar($input);
+
+} elseif ($uri === '/api/publico/consultar-cedula' && $method === 'POST') {
+    AuthController::consultarCedulaVenezuela($input);
 
 } elseif ($uri === '/api/catalogos' && $method === 'GET') {
     CatalogoController::obtenerTodos();

@@ -139,6 +139,389 @@ class AuthController {
         return json_decode($response, true);
     }
 
+    private static function formatearNombrePropio($texto) {
+        $limpio = trim((string)$texto);
+        if ($limpio === '') {
+            return '';
+        }
+        $limpio = preg_replace('/\s+/', ' ', $limpio);
+        return mb_convert_case(mb_strtolower($limpio, 'UTF-8'), MB_CASE_TITLE, 'UTF-8');
+    }
+
+    private static function normalizarFechaVenezuela($fechaRaw) {
+        $f = trim((string)$fechaRaw);
+        if ($f === '') {
+            return '';
+        }
+        // Formato YYYY-MM-DD o YYYY/MM/DD
+        if (preg_match('/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/', $f, $m)) {
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            $d = (int)$m[3];
+            if (checkdate($mo, $d, $y)) {
+                return sprintf('%04d-%02d-%02d', $y, $mo, $d);
+            }
+        }
+        // Formato DD/MM/YYYY o DD-MM-YYYY
+        if (preg_match('/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})/', $f, $m)) {
+            $d = (int)$m[1];
+            $mo = (int)$m[2];
+            $y = (int)$m[3];
+            if (checkdate($mo, $d, $y)) {
+                return sprintf('%04d-%02d-%02d', $y, $mo, $d);
+            }
+        }
+        return '';
+    }
+
+    private static function separarNombresApellidos($nombresCompletos, $apellidosCompletos = '') {
+        $nomStr = trim(preg_replace('/\s+/', ' ', (string)$nombresCompletos));
+        $apeStr = trim(preg_replace('/\s+/', ' ', (string)$apellidosCompletos));
+
+        $pNom = '';
+        $sNom = '';
+        $pApe = '';
+        $sApe = '';
+
+        if ($nomStr !== '' && $apeStr !== '') {
+            $partesN = explode(' ', $nomStr, 2);
+            $pNom = $partesN[0] ?? '';
+            $sNom = $partesN[1] ?? '';
+
+            $partesA = explode(' ', $apeStr, 2);
+            $pApe = $partesA[0] ?? '';
+            $sApe = $partesA[1] ?? '';
+        } elseif ($nomStr !== '') {
+            $tokens = explode(' ', $nomStr);
+            $total = count($tokens);
+            if ($total === 1) {
+                $pNom = $tokens[0];
+            } elseif ($total === 2) {
+                $pNom = $tokens[0];
+                $pApe = $tokens[1];
+            } elseif ($total === 3) {
+                $pNom = $tokens[0];
+                $sNom = $tokens[1];
+                $pApe = $tokens[2];
+            } else {
+                $pNom = $tokens[0];
+                $sNom = $tokens[1];
+                $pApe = $tokens[2];
+                $sApe = implode(' ', array_slice($tokens, 3));
+            }
+        }
+
+        return [
+            'nombre'           => self::formatearNombrePropio($pNom),
+            'segundo_nombre'   => self::formatearNombrePropio($sNom),
+            'apellido'         => self::formatearNombrePropio($pApe),
+            'segundo_apellido' => self::formatearNombrePropio($sApe),
+        ];
+    }
+
+    private static function ejecutarPeticionCedulaVe($url, $postFields = null) {
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 12);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+        curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Accept: application/json, text/html, */*',
+            'Accept-Language: es-VE,es;q=0.9',
+            'Referer: https://cedula.com.ve/'
+        ]);
+
+        if ($postFields !== null) {
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($postFields));
+        }
+
+        $body = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+
+        return [
+            'ok'        => ($err === '' && $httpCode >= 200 && $httpCode < 400 && is_string($body) && trim($body) !== ''),
+            'http_code' => $httpCode,
+            'body'      => is_string($body) ? $body : '',
+            'error'     => $err
+        ];
+    }
+
+    private static function parsearRespuestaCedulaVe($rawBody) {
+        $texto = trim((string)$rawBody);
+        if ($texto === '') {
+            return null;
+        }
+
+        // 1. Intentar decodificar como JSON directo o embebido
+        $json = json_decode($texto, true);
+        if (!is_array($json) && preg_match('/\{[\s\S]*\}/', $texto, $mJson)) {
+            $json = json_decode($mJson[0], true);
+        }
+
+        if (is_array($json)) {
+            $raiz = isset($json['data']) && is_array($json['data']) ? $json['data'] : (isset($json['resultado']) && is_array($json['resultado']) ? $json['resultado'] : $json);
+            if (isset($raiz[0]) && is_array($raiz[0])) {
+                $raiz = $raiz[0];
+            }
+
+            $mapLower = [];
+            foreach ($raiz as $k => $v) {
+                if (is_scalar($v)) {
+                    $mapLower[strtolower(trim((string)$k))] = trim((string)$v);
+                }
+            }
+
+            $pNom = $mapLower['primer_nombre'] ?? $mapLower['primernombre'] ?? $mapLower['nombre1'] ?? $mapLower['first_name'] ?? '';
+            $sNom = $mapLower['segundo_nombre'] ?? $mapLower['segundonombre'] ?? $mapLower['nombre2'] ?? $mapLower['middle_name'] ?? '';
+            $pApe = $mapLower['primer_apellido'] ?? $mapLower['primerapellido'] ?? $mapLower['apellido1'] ?? $mapLower['last_name'] ?? '';
+            $sApe = $mapLower['segundo_apellido'] ?? $mapLower['segundoapellido'] ?? $mapLower['apellido2'] ?? $mapLower['second_last_name'] ?? '';
+
+            $fNacRaw = $mapLower['fecha_nacimiento']
+                ?? $mapLower['fechanacimiento']
+                ?? $mapLower['fecha_nac']
+                ?? $mapLower['fnac']
+                ?? $mapLower['nacimiento']
+                ?? $mapLower['birth_date']
+                ?? '';
+
+            $fNac = self::normalizarFechaVenezuela($fNacRaw);
+
+            if ($pNom !== '' || $pApe !== '') {
+                return [
+                    'nombre'           => self::formatearNombrePropio($pNom),
+                    'segundo_nombre'   => self::formatearNombrePropio($sNom),
+                    'apellido'         => self::formatearNombrePropio($pApe),
+                    'segundo_apellido' => self::formatearNombrePropio($sApe),
+                    'fecha_nacimiento' => $fNac,
+                ];
+            }
+
+            $nombresGen   = $mapLower['nombres'] ?? $mapLower['nombre'] ?? $mapLower['name'] ?? $mapLower['nombre_completo'] ?? '';
+            $apellidosGen = $mapLower['apellidos'] ?? $mapLower['apellido'] ?? $mapLower['surname'] ?? '';
+
+            if ($nombresGen !== '' || $apellidosGen !== '') {
+                $sep = self::separarNombresApellidos($nombresGen, $apellidosGen);
+                if ($sep['nombre'] !== '' || $sep['apellido'] !== '') {
+                    $sep['fecha_nacimiento'] = $fNac;
+                    return $sep;
+                }
+            }
+        }
+
+        // 2. Parsear HTML (tablas o etiquetas clave: valor de web/test.php)
+        $htmlDecodificado = html_entity_decode($texto, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $sinTags = strip_tags(str_replace(['<br>', '<br/>', '<br />', '</tr>', '</td>', '</th>', '</p>', '</div>', '</li>'], "\n", $htmlDecodificado));
+        $lineas = array_values(array_filter(array_map('trim', explode("\n", $sinTags)), function ($l) {
+            return $l !== '';
+        }));
+
+        $pNom = '';
+        $sNom = '';
+        $pApe = '';
+        $sApe = '';
+        $nombres = '';
+        $apellidos = '';
+        $nombreCompleto = '';
+        $fNac = '';
+
+        $totalLineas = count($lineas);
+        for ($i = 0; $i < $totalLineas; $i++) {
+            $linea = $lineas[$i];
+            $siguiente = $lineas[$i + 1] ?? '';
+
+            // Caso "Etiqueta: Valor" en la misma línea
+            if (preg_match('/^(primer\s*nombre|1er\s*nombre)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $pNom = trim($m[2]);
+            } elseif (preg_match('/^(segundo\s*nombre|2do\s*nombre)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $sNom = trim($m[2]);
+            } elseif (preg_match('/^(primer\s*apellido|1er\s*apellido)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $pApe = trim($m[2]);
+            } elseif (preg_match('/^(segundo\s*apellido|2do\s*apellido)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $sApe = trim($m[2]);
+            } elseif (preg_match('/^(nombres?)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $nombres = trim($m[2]);
+            } elseif (preg_match('/^(apellidos?)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $apellidos = trim($m[2]);
+            } elseif (preg_match('/^(nombre\s*completo|ciudadano)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $nombreCompleto = trim($m[2]);
+            } elseif (preg_match('/^(fecha\s*(de)?\s*nacimiento|f\.?\s*nac\.?)\s*[:\-]\s*(.+)$/iu', $linea, $m)) {
+                $fNac = self::normalizarFechaVenezuela($m[3]);
+            }
+
+            // Caso celda <th>Etiqueta</th><td>Valor</td> (en líneas consecutivas)
+            if ($siguiente !== '') {
+                if (preg_match('/^(primer\s*nombre|1er\s*nombre)\s*[:\-]?$/iu', $linea)) {
+                    $pNom = $siguiente;
+                } elseif (preg_match('/^(segundo\s*nombre|2do\s*nombre)\s*[:\-]?$/iu', $linea)) {
+                    $sNom = $siguiente;
+                } elseif (preg_match('/^(primer\s*apellido|1er\s*apellido)\s*[:\-]?$/iu', $linea)) {
+                    $pApe = $siguiente;
+                } elseif (preg_match('/^(segundo\s*apellido|2do\s*apellido)\s*[:\-]?$/iu', $linea)) {
+                    $sApe = $siguiente;
+                } elseif (preg_match('/^(nombres?)\s*[:\-]?$/iu', $linea)) {
+                    $nombres = $siguiente;
+                } elseif (preg_match('/^(apellidos?)\s*[:\-]?$/iu', $linea)) {
+                    $apellidos = $siguiente;
+                } elseif (preg_match('/^(nombre\s*completo|ciudadano)\s*[:\-]?$/iu', $linea)) {
+                    $nombreCompleto = $siguiente;
+                } elseif (preg_match('/^(fecha\s*(de)?\s*nacimiento|f\.?\s*nac\.?)\s*[:\-]?$/iu', $linea)) {
+                    $fNac = self::normalizarFechaVenezuela($siguiente);
+                }
+            }
+        }
+
+        if ($fNac === '' && preg_match('/\b(\d{4}[-\/]\d{2}[-\/]\d{2}|\d{2}[-\/]\d{2}[-\/]\d{4})\b/', $sinTags, $mFecha)) {
+            $fNac = self::normalizarFechaVenezuela($mFecha[1]);
+        }
+
+        if ($pNom !== '' || $pApe !== '') {
+            return [
+                'nombre'           => self::formatearNombrePropio($pNom),
+                'segundo_nombre'   => self::formatearNombrePropio($sNom),
+                'apellido'         => self::formatearNombrePropio($pApe),
+                'segundo_apellido' => self::formatearNombrePropio($sApe),
+                'fecha_nacimiento' => $fNac,
+            ];
+        }
+
+        if ($nombres !== '' || $apellidos !== '') {
+            $sep = self::separarNombresApellidos($nombres, $apellidos);
+            if ($sep['nombre'] !== '' || $sep['apellido'] !== '') {
+                $sep['fecha_nacimiento'] = $fNac;
+                return $sep;
+            }
+        }
+
+        if ($nombreCompleto !== '') {
+            $sep = self::separarNombresApellidos($nombreCompleto, '');
+            if ($sep['nombre'] !== '' || $sep['apellido'] !== '') {
+                $sep['fecha_nacimiento'] = $fNac;
+                return $sep;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * POST /api/publico/consultar-cedula
+     * Consulta datos de ciudadano venezolano en https://cedula.com.ve/web/test.php
+     */
+    public static function consultarCedulaVenezuela($input) {
+        try {
+            $tipo = strtoupper(trim((string)($input['tipo_identificacion'] ?? 'V')));
+            $cedulaRaw = trim((string)($input['cedula'] ?? ''));
+            $cedula = preg_replace('/[^0-9]/', '', $cedulaRaw);
+
+            if ($cedula === '' || strlen($cedula) < 5) {
+                http_response_code(400);
+                echo json_encode([
+                    "status"     => "error",
+                    "encontrado" => false,
+                    "mensaje"    => "Ingrese un número de cédula válido."
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            // Verificar primero si la cédula ya tiene cuenta registrada en el sistema
+            $pdo = Database::conectar();
+            $check = $pdo->prepare("SELECT id FROM gm_usuarios_extendidos WHERE cedula = ? LIMIT 1");
+            $check->execute([$cedula]);
+            if ($check->fetch()) {
+                http_response_code(409);
+                echo json_encode([
+                    "status"     => "error",
+                    "encontrado" => false,
+                    "ya_existe"  => true,
+                    "mensaje"    => "Este número de cédula ya se encuentra registrado en el sistema."
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            if ($tipo !== 'V' && $tipo !== 'E') {
+                echo json_encode([
+                    "status"     => "success",
+                    "encontrado" => false,
+                    "mensaje"    => "Complete los datos manualmente."
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $baseEndpoint = 'https://cedula.com.ve/web/test.php';
+            $datosEncontrados = null;
+
+            // Intento 1: GET con parámetros estándar (nacionalidad/letra + cedula)
+            $queryVariants = [
+                ['nacionalidad' => $tipo, 'cedula' => $cedula],
+                ['letra' => $tipo, 'cedula' => $cedula],
+                ['cedula' => $tipo . $cedula],
+                ['cedula' => $cedula],
+            ];
+
+            foreach ($queryVariants as $params) {
+                $urlGet = $baseEndpoint . '?' . http_build_query($params);
+                $resp = self::ejecutarPeticionCedulaVe($urlGet, null);
+                if ($resp['ok']) {
+                    $parsed = self::parsearRespuestaCedulaVe($resp['body']);
+                    if ($parsed !== null && ($parsed['nombre'] !== '' || $parsed['apellido'] !== '')) {
+                        $datosEncontrados = $parsed;
+                        break;
+                    }
+                }
+            }
+
+            // Intento 2: POST si el formulario de test.php procesa por POST
+            if ($datosEncontrados === null) {
+                $postVariants = [
+                    ['nacionalidad' => $tipo, 'cedula' => $cedula],
+                    ['letra' => $tipo, 'cedula' => $cedula],
+                    ['cedula' => $cedula],
+                ];
+                foreach ($postVariants as $postData) {
+                    $resp = self::ejecutarPeticionCedulaVe($baseEndpoint, $postData);
+                    if ($resp['ok']) {
+                        $parsed = self::parsearRespuestaCedulaVe($resp['body']);
+                        if ($parsed !== null && ($parsed['nombre'] !== '' || $parsed['apellido'] !== '')) {
+                            $datosEncontrados = $parsed;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if ($datosEncontrados !== null) {
+                echo json_encode([
+                    "status"     => "success",
+                    "encontrado" => true,
+                    "mensaje"    => "Datos encontrados automáticamente.",
+                    "data"       => $datosEncontrados
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            // Si no existe o el portal no devolvió datos, se permite llenar manualmente sin bloquear al paciente
+            echo json_encode([
+                "status"     => "success",
+                "encontrado" => false,
+                "mensaje"    => "No se encontraron datos automáticos para esta cédula. Por favor complételos manualmente."
+            ], JSON_UNESCAPED_UNICODE);
+
+        } catch (Exception $e) {
+            // Ante cualquier error externo, permitimos continuar manualmente
+            echo json_encode([
+                "status"     => "success",
+                "encontrado" => false,
+                "mensaje"    => "Complete sus datos personales manualmente."
+            ], JSON_UNESCAPED_UNICODE);
+        }
+    }
+
     /**
      * POST /api/auth/enviar-otp
      */
