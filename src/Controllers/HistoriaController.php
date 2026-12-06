@@ -8,9 +8,6 @@ use Exception;
 
 class HistoriaController {
 
-    /**
-     * Asegura que gm_historias_medicas y gm_historias_examenes tengan las columnas requeridas
-     */
     private static function asegurarEsquemaHistorias(PDO $pdo): void {
         try {
             $cols = $pdo->query("SHOW COLUMNS FROM gm_historias_medicas")->fetchAll(PDO::FETCH_COLUMN);
@@ -156,16 +153,11 @@ class HistoriaController {
         }
     }
 
-    /**
-     * Verifica si una cita ya está financiada o ya tiene un registro de pago en gm_finanzas,
-     * para evitar duplicar el cobro al cerrar la historia médica.
-     */
     private static function citaYaTieneFinanciamientoOCobro(PDO $pdo, int $citaId): bool {
         if ($citaId <= 0) {
             return false;
         }
 
-        // 1. Verificar columnas de financiamiento en gm_citas
         try {
             $stmtCita = $pdo->prepare("SELECT * FROM gm_citas WHERE id = :cid LIMIT 1");
             $stmtCita->execute([':cid' => $citaId]);
@@ -180,7 +172,6 @@ class HistoriaController {
             }
         } catch (Exception $e) {}
 
-        // 2. Verificar si existe una Cuenta por Cobrar vinculada a esta cita
         try {
             $stmtCxc = $pdo->prepare("SELECT COUNT(*) FROM gm_cuentas_por_cobrar WHERE cita_id = :cid");
             $stmtCxc->execute([':cid' => $citaId]);
@@ -189,7 +180,6 @@ class HistoriaController {
             }
         } catch (Exception $e) {}
 
-        // 3. Verificar si ya existe un asiento en gm_finanzas vinculado a esta cita (ej. pago de contado adelantado o 1ra cuota)
         try {
             $colsFin = $pdo->query("SHOW COLUMNS FROM gm_finanzas")->fetchAll(PDO::FETCH_COLUMN);
             if (in_array('cita_id', $colsFin, true)) {
@@ -240,6 +230,7 @@ class HistoriaController {
 
             $pdo = Database::conectar();
             self::asegurarEsquemaHistorias($pdo);
+            CitaColaCheckInService::asegurarEsquemaCola($pdo);
             $pdo->beginTransaction();
 
             // Si no vino cita_id explícito, buscar cita activa del día de hoy para ese paciente y médico
@@ -439,30 +430,62 @@ class HistoriaController {
                 $tid = (int)$stmtT->fetchColumn();
             }
 
+            $duracionEnviada = (int)($input['duracion_segundos'] ?? $input['tiempo_segundos'] ?? 0);
+            $inicioEnviadoRaw = trim((string)($input['inicio_atencion'] ?? ''));
+            $finEnviadoRaw    = trim((string)($input['fin_atencion'] ?? ''));
+
+            $inicioSql = ($inicioEnviadoRaw !== '' && strtotime($inicioEnviadoRaw) !== false)
+                ? date('Y-m-d H:i:s', strtotime($inicioEnviadoRaw))
+                : null;
+            $finSql = ($finEnviadoRaw !== '' && strtotime($finEnviadoRaw) !== false)
+                ? date('Y-m-d H:i:s', strtotime($finEnviadoRaw))
+                : date('Y-m-d H:i:s');
+
+            if ($duracionEnviada <= 0 && $inicioSql !== null) {
+                $diff = strtotime($finSql) - strtotime($inicioSql);
+                if ($diff > 0) {
+                    $duracionEnviada = $diff;
+                }
+            }
+
             if ($tid > 0) {
-                $pdo->prepare("
-                    UPDATE gm_tiempo_atencion 
-                    SET fin = NOW(),
-                        tiempo = GREATEST(1, TIMESTAMPDIFF(SECOND, inicio, NOW())),
-                        estado = 'completado'
-                    WHERE id = :id
-                ")->execute([':id' => $tid]);
+                if ($duracionEnviada > 0) {
+                    $pdo->prepare("
+                        UPDATE gm_tiempo_atencion 
+                        SET fin = :fin,
+                            tiempo = :tiempo,
+                            estado = 'completado'
+                        WHERE id = :id
+                    ")->execute([
+                        ':fin'    => $finSql,
+                        ':tiempo' => max(1, $duracionEnviada),
+                        ':id'     => $tid
+                    ]);
+                } else {
+                    $pdo->prepare("
+                        UPDATE gm_tiempo_atencion 
+                        SET fin = NOW(),
+                            tiempo = GREATEST(1, TIMESTAMPDIFF(SECOND, inicio, NOW())),
+                            estado = 'completado'
+                        WHERE id = :id
+                    ")->execute([':id' => $tid]);
+                }
             } else {
-                $duracionSeg = isset($input['tiempo_segundos']) && (int)$input['tiempo_segundos'] > 0
-                    ? (int)$input['tiempo_segundos']
-                    : 60;
-                $inicioCalc = date('Y-m-d H:i:s', time() - $duracionSeg);
+                $duracionSeg = $duracionEnviada > 0 ? $duracionEnviada : 60;
+                $inicioCalc  = $inicioSql ?? date('Y-m-d H:i:s', strtotime($finSql) - $duracionSeg);
+                $diaRegistro = substr($inicioCalc, 0, 10) ?: $hoyCaracas;
 
                 $pdo->prepare("
                     INSERT INTO gm_tiempo_atencion (cita_id, medico_id, paciente_id, dia, tiempo, estado, inicio, fin)
-                    VALUES (:cid, :med, :pac, :dia, :tiempo, 'completado', :inicio, NOW())
+                    VALUES (:cid, :med, :pac, :dia, :tiempo, 'completado', :inicio, :fin)
                 ")->execute([
                     ':cid'    => $cidTiempo,
                     ':med'    => $medicoId,
                     ':pac'    => $pacienteId,
-                    ':dia'    => $hoyCaracas,
-                    ':tiempo' => $duracionSeg,
-                    ':inicio' => $inicioCalc
+                    ':dia'    => $diaRegistro,
+                    ':tiempo' => max(1, $duracionSeg),
+                    ':inicio' => $inicioCalc,
+                    ':fin'    => $finSql
                 ]);
             }
 

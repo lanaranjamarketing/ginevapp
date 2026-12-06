@@ -76,11 +76,23 @@ class CitaController {
                            m.apellido AS medico_apellido,
                            m.segundo_apellido AS medico_segundo_apellido,
                            m.sexo AS medico_sexo,
-                           COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad
+                           COALESCE(NULLIF(m.especialidad, ''), m.ocupacion, 'Especialista Médico') AS medico_especialidad,
+                           COALESCE(ta.tiempo, 0) AS duracion_segundos,
+                           ta.inicio AS inicio_atencion,
+                           ta.fin AS fin_atencion
                            $selectEstatus
                     FROM gm_citas c
                     LEFT JOIN gm_usuarios_extendidos p ON p.user_id = c.paciente_id
                     LEFT JOIN gm_usuarios_extendidos m ON m.user_id = c.medico_id
+                    LEFT JOIN (
+                        SELECT t1.cita_id, t1.tiempo, t1.inicio, t1.fin
+                        FROM gm_tiempo_atencion t1
+                        INNER JOIN (
+                            SELECT cita_id, MAX(id) AS max_id
+                            FROM gm_tiempo_atencion
+                            GROUP BY cita_id
+                        ) t2 ON t1.id = t2.max_id
+                    ) ta ON ta.cita_id = c.id
                     $joinEstatus
                     $whereSql
                     ORDER BY
@@ -102,6 +114,16 @@ class CitaController {
 
             foreach ($citas as &$cita) {
                 $cita['tiene_financiamiento'] = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $cita);
+                $durSeg = (int)($cita['duracion_segundos'] ?? 0);
+                if ($durSeg <= 0 && !empty($cita['inicio_atencion']) && !empty($cita['fin_atencion'])) {
+                    $tsIni = strtotime((string)$cita['inicio_atencion']);
+                    $tsFin = strtotime((string)$cita['fin_atencion']);
+                    if ($tsIni !== false && $tsFin !== false && $tsFin > $tsIni) {
+                        $durSeg = $tsFin - $tsIni;
+                    }
+                }
+                $cita['duracion_segundos']   = $durSeg;
+                $cita['duracion_formateada'] = CitaColaCheckInService::formatearDuracionSegundos($durSeg);
             }
             unset($cita);
 
@@ -120,8 +142,6 @@ class CitaController {
 
     /**
      * POST /api/citas
-     * Agenda una nueva cita, detecta si el día es Orden de Llegada o Hora Programada,
-     * calcula montos de servicios y registra financiamiento con cuotas si corresponde.
      */
     public static function crear($input = null): void {
         try {
@@ -157,7 +177,6 @@ class CitaController {
             CitaColaCheckInService::asegurarEsquemaCola($pdo);
             CitaFinanciamientoService::asegurarEsquemaFinanciamiento($pdo);
 
-            // Detectar modalidad desde el calendario
             $tipoCita = trim((string)($input['tipo_cita'] ?? ''));
             if ($calendarioId <= 0) {
                 $stmtCalMed = $pdo->prepare("SELECT id, dias_config FROM gm_calendarios WHERE medico_id = :mid ORDER BY id ASC LIMIT 1");
@@ -179,7 +198,6 @@ class CitaController {
                 $tipoCita = 'Hora Programada';
             }
 
-            // Resolver servicios y montos
             $serviciosResueltos = CitaFinanciamientoService::resolverServiciosCita(
                 $pdo,
                 $medicoId,
@@ -299,8 +317,6 @@ class CitaController {
 
     /**
      * PUT /api/citas
-     * Actualiza el estado (reservada, confirmada, en_espera, en_consulta, completada, cancelada),
-     * fecha, hora o notas de una cita existente.
      */
     public static function actualizar($input = null): void {
         try {
@@ -402,9 +418,6 @@ class CitaController {
         CitaColaCheckInService::iniciarAtencion($input);
     }
 
-    /**
-     * Normaliza una ruta o nombre de archivo de avatar hacia una URL pública HTTPS válida.
-     */
     private static function normalizarUrlAvatar(?string $raw): string {
         $val = trim((string)$raw);
         if ($val === '' || strtolower($val) === 'null') {
@@ -430,10 +443,6 @@ class CitaController {
         return '';
     }
 
-    /**
-     * Lee todos los pares clave => valor de gm_medico_meta buscando por cualquier ID asociado
-     * al médico (tanto user_id ej. 1001/1004 como el id de gm_usuarios_extendidos ej. 1/12).
-     */
     private static function obtenerMetaMedico(PDO $pdo, array $idsCandidatos): array {
         $meta = [];
         $idsLimpios = array_values(array_unique(array_filter(array_map('intval', $idsCandidatos), static fn($v) => $v > 0)));
@@ -459,7 +468,6 @@ class CitaController {
 
     /**
      * GET /api/marketplace/medicos
-     * Devuelve el catálogo completo de médicos activos para el módulo Servicios del paciente.
      */
     public static function listarMarketplace(): void {
         try {
@@ -523,7 +531,6 @@ class CitaController {
                     }
                 }
 
-                // Evitar confundir 'activo'/'inactivo' en la columna estado con el estado geográfico
                 $estadoColRaw = trim((string)($med['estado'] ?? ''));
                 $esEstatusCuenta = in_array(strtolower($estadoColRaw), ['activo', 'inactivo', 'pendiente', 'suspendido', '1', '0'], true);
 
@@ -552,7 +559,6 @@ class CitaController {
 
                 $sedes = [];
 
-                // Fuente A: gm_medico_meta -> sedes_multiples
                 if (!empty($meta['sedes_multiples'])) {
                     $parsedMetaSedes = is_string($meta['sedes_multiples'])
                         ? json_decode($meta['sedes_multiples'], true)
@@ -587,7 +593,6 @@ class CitaController {
                     }
                 }
 
-                // Fuente B: Tabla dedicada gm_sedes
                 if (empty($sedes)) {
                     try {
                         $stmtSedes = $pdo->prepare("SELECT * FROM gm_sedes WHERE medico_id IN ($placeholdersIds)");
@@ -608,7 +613,6 @@ class CitaController {
                     } catch (Exception $e) {}
                 }
 
-                // Fuente C: gm_configuracion -> sedes_medico_{id}
                 if (empty($sedes)) {
                     foreach ($idsCandidatos as $cid) {
                         try {
