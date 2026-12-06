@@ -178,6 +178,153 @@ class MasterAdminController
     // =========================================================================
     // 2. GESTIÓN DE PACIENTES, MÉDICOS, ASISTENTES Y LABORATORIOS
     // =========================================================================
+    public static function consultarCedulaCne(array $input = []): void
+    {
+        $pdo = Database::conectar();
+        if (empty($input)) {
+            $raw = json_decode(file_get_contents('php://input'), true);
+            $input = is_array($raw) ? $raw : $_POST;
+        }
+        self::validarMasterAdmin($pdo, $input);
+
+        $nacionalidad = strtoupper(trim((string)($input['nacionalidad'] ?? $input['tipo'] ?? $_GET['nacionalidad'] ?? $_GET['tipo'] ?? 'V')));
+        $cedula = preg_replace('/\D+/', '', (string)($input['cedula'] ?? $_GET['cedula'] ?? ''));
+
+        if (!in_array($nacionalidad, ['V', 'E'], true) || strlen($cedula) < 5 || strlen($cedula) > 10) {
+            http_response_code(422);
+            echo json_encode([
+                'status'  => 'error',
+                'mensaje' => 'Cédula inválida. Debe contener entre 5 y 10 dígitos.',
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        // 1. Verificar primero si ya existe localmente en gm_usuarios_extendidos
+        $stmtLocal = $pdo->prepare("
+            SELECT nombre, apellido, edad, sexo, pais, estado, direccion_detalle, whatsapp, email
+            FROM gm_usuarios_extendidos
+            WHERE tipo_identificacion = :tipo AND cedula = :ced
+            LIMIT 1
+        ");
+        $stmtLocal->execute([':tipo' => $nacionalidad, ':ced' => $cedula]);
+        if ($local = $stmtLocal->fetch(PDO::FETCH_ASSOC)) {
+            echo json_encode([
+                'status'  => 'success',
+                'fuente'  => 'local',
+                'existe'  => true,
+                'data'    => [
+                    'nacionalidad' => $nacionalidad,
+                    'cedula'       => $cedula,
+                    'nombre'       => trim((string)($local['nombre'] ?? '')),
+                    'apellido'     => trim((string)($local['apellido'] ?? '')),
+                    'edad'         => (int)($local['edad'] ?? 0),
+                    'sexo'         => (string)($local['sexo'] ?? ''),
+                    'pais'         => (string)($local['pais'] ?? 'Venezuela'),
+                    'estado'       => (string)($local['estado'] ?? ''),
+                    'direccion'    => (string)($local['direccion_detalle'] ?? ''),
+                    'whatsapp'     => (string)($local['whatsapp'] ?? ''),
+                    'email'        => (string)($local['email'] ?? ''),
+                ],
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        // 2. Consultar proxy hacia cedula.com.ve/web/test.php
+        $url = 'https://cedula.com.ve/web/test.php';
+        $postFields = http_build_query([
+            'nacionalidad' => $nacionalidad,
+            'cedula'       => $cedula,
+        ]);
+
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL            => $url,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $postFields,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_TIMEOUT        => 12,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_HTTPHEADER     => [
+                'Content-Type: application/x-www-form-urlencoded',
+                'Origin: https://cedula.com.ve',
+                'Referer: https://cedula.com.ve/web/test.php',
+                'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            ],
+        ]);
+
+        $response = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+
+        if ($response === false || $httpCode >= 400) {
+            http_response_code(502);
+            echo json_encode([
+                'status'  => 'error',
+                'mensaje' => 'No se pudo conectar con cedula.com.ve.',
+                'detalle' => $curlError,
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $json = json_decode((string)$response, true);
+        if (is_array($json)) {
+            $data = $json['data'] ?? $json;
+            $primerNombre    = trim((string)($data['primer_nombre'] ?? $data['nombre1'] ?? ''));
+            $segundoNombre   = trim((string)($data['segundo_nombre'] ?? $data['nombre2'] ?? ''));
+            $primerApellido  = trim((string)($data['primer_apellido'] ?? $data['apellido1'] ?? ''));
+            $segundoApellido = trim((string)($data['segundo_apellido'] ?? $data['apellido2'] ?? ''));
+
+            $nombres   = trim("$primerNombre $segundoNombre") ?: trim((string)($data['nombres'] ?? $data['nombre'] ?? ''));
+            $apellidos = trim("$primerApellido $segundoApellido") ?: trim((string)($data['apellidos'] ?? $data['apellido'] ?? ''));
+
+            if ($nombres !== '' || $apellidos !== '') {
+                echo json_encode([
+                    'status' => 'success',
+                    'fuente' => 'cne',
+                    'existe' => false,
+                    'data'   => [
+                        'nacionalidad' => $nacionalidad,
+                        'cedula'       => $cedula,
+                        'nombre'       => mb_convert_case($nombres, MB_CASE_TITLE, 'UTF-8'),
+                        'apellido'     => mb_convert_case($apellidos, MB_CASE_TITLE, 'UTF-8'),
+                        'raw'          => $data,
+                    ],
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+        }
+
+        $textoLimpio = html_entity_decode(
+            strip_tags(str_replace(['<br>', '<br/>', '<br />', '</td>', '</tr>'], "\n", (string)$response)),
+            ENT_QUOTES,
+            'UTF-8'
+        );
+
+        if (preg_match('/Nombre(?:s)?\s*:\s*([^\n\r]+)/i', $textoLimpio, $mNom) &&
+            preg_match('/Apellido(?:s)?\s*:\s*([^\n\r]+)/i', $textoLimpio, $mApe)) {
+            echo json_encode([
+                'status' => 'success',
+                'fuente' => 'cne',
+                'existe' => false,
+                'data'   => [
+                    'nacionalidad' => $nacionalidad,
+                    'cedula'       => $cedula,
+                    'nombre'       => mb_convert_case(trim($mNom[1]), MB_CASE_TITLE, 'UTF-8'),
+                    'apellido'     => mb_convert_case(trim($mApe[1]), MB_CASE_TITLE, 'UTF-8'),
+                ],
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        http_response_code(404);
+        echo json_encode([
+            'status'  => 'not_found',
+            'mensaje' => 'No se encontraron datos para la cédula consultada.',
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
     public static function listarUsuarios(): void
     {
         $pdo = Database::conectar();

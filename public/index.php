@@ -237,6 +237,7 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/medico/avatar",
             "GET /api/medico/avatar/ver",
             "GET /api/master/resumen",
+            "POST /api/master/consultar-cedula",
             "GET /api/master/usuarios",
             "POST /api/master/usuarios",
             "POST /api/master/usuarios/estado",
@@ -571,6 +572,9 @@ if ($uri === '/' || $uri === '/api') {
 // =========================================================================
 } elseif ($uri === '/api/master/resumen' && $method === 'GET') {
     MasterAdminController::obtenerResumen();
+
+} elseif ($uri === '/api/master/consultar-cedula' && $method === 'POST') {
+    MasterAdminController::consultarCedulaCne($input);
 
 } elseif ($uri === '/api/master/usuarios' && $method === 'GET') {
     MasterAdminController::listarUsuarios();
