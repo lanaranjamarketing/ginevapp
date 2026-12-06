@@ -314,7 +314,47 @@ class AuthController {
             }
         }
 
-        // 2. Parsear HTML (tablas o etiquetas clave: valor de web/test.php)
+        // 2. Parsear HTML usando DOMDocument (celdas de tabla de web/test.php)
+        if (class_exists('\DOMDocument')) {
+            libxml_use_internal_errors(true);
+            $dom = new \DOMDocument();
+            $dom->loadHTML('<?xml encoding="UTF-8">' . $texto);
+            libxml_clear_errors();
+
+            $rows = $dom->getElementsByTagName('tr');
+            $nombreTabla = '';
+            $fechaTabla = '';
+            foreach ($rows as $tr) {
+                $cells = [];
+                foreach ($tr->childNodes as $child) {
+                    if ($child->nodeName === 'td' || $child->nodeName === 'th') {
+                        $val = trim(preg_replace('/\s+/', ' ', html_entity_decode($child->textContent, ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+                        if ($val !== '') {
+                            $cells[] = $val;
+                        }
+                    }
+                }
+                if (count($cells) >= 2) {
+                    $label = mb_strtolower(rtrim($cells[0], ': '), 'UTF-8');
+                    $valor = $cells[1];
+                    if (in_array($label, ['nombre', 'nombres', 'nombre completo', 'ciudadano'], true)) {
+                        $nombreTabla = $valor;
+                    } elseif (strpos($label, 'nacimiento') !== false) {
+                        $fechaTabla = self::normalizarFechaVenezuela($valor);
+                    }
+                }
+            }
+
+            if ($nombreTabla !== '') {
+                $sep = self::separarNombresApellidos($nombreTabla, '');
+                if ($sep['nombre'] !== '' || $sep['apellido'] !== '') {
+                    $sep['fecha_nacimiento'] = $fechaTabla;
+                    return $sep;
+                }
+            }
+        }
+
+        // 3. Fallback texto plano (tablas o etiquetas clave: valor de web/test.php)
         $htmlDecodificado = html_entity_decode($texto, ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $sinTags = strip_tags(str_replace(['<br>', '<br/>', '<br />', '</tr>', '</td>', '</th>', '</p>', '</div>', '</li>'], "\n", $htmlDecodificado));
         $lineas = array_values(array_filter(array_map('trim', explode("\n", $sinTags)), function ($l) {
@@ -500,7 +540,8 @@ class AuthController {
                     "status"     => "success",
                     "encontrado" => true,
                     "mensaje"    => "Datos encontrados automáticamente.",
-                    "data"       => $datosEncontrados
+                    "data"       => $datosEncontrados,
+                    "datos"      => $datosEncontrados
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
