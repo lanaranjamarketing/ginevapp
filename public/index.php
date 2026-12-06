@@ -389,6 +389,9 @@ if ($uri === '/' || $uri === '/api') {
 } elseif ($uri === '/api/transcribir-audio' && $method === 'POST') {
     AudioController::transcribir($input);
 
+} elseif ($uri === '/api/refinar-texto-clinico' && $method === 'POST') {
+    AudioController::refinarTexto($input);
+
 } elseif ($uri === '/api/examenes' && $method === 'PUT') {
     HistoriaController::actualizarExamen($input);
 

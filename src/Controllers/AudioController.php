@@ -188,6 +188,39 @@ class AudioController {
         }
     }
 
+    /**
+     * POST /api/refinar-texto-clinico
+     * Recibe texto transcrito en tiempo real desde el micrófono móvil y corrige
+     * errores fonéticos de transcripción y ortografía médica usando Gemini.
+     */
+    public static function refinarTexto($input = []) {
+        try {
+            $texto = trim((string)($input['texto'] ?? ''));
+            $campo = trim((string)($input['campo'] ?? 'nota clínica'));
+
+            if ($texto === '') {
+                echo json_encode([
+                    "status" => "success",
+                    "texto"  => "",
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $textoRefinado = GeminiClinicalRefiner::refinarTextoIndividual($texto, $campo);
+
+            echo json_encode([
+                "status" => "success",
+                "texto"  => $textoRefinado !== '' ? $textoRefinado : $texto,
+            ], JSON_UNESCAPED_UNICODE);
+        } catch (Exception $e) {
+            echo json_encode([
+                "status"  => "success",
+                "texto"   => trim((string)($input['texto'] ?? '')),
+                "aviso"   => $e->getMessage(),
+            ], JSON_UNESCAPED_UNICODE);
+        }
+    }
+
     private static function detectarMime(string $ext): string {
         $map = [
             'm4a'  => 'audio/mp4',
