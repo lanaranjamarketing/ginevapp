@@ -3,6 +3,7 @@ namespace App\Controllers;
 
 use App\Config\Database;
 use App\Documentos\InformeMedicoPdfGenerator;
+use App\Services\GeminiClinicalRefiner;
 use PDO;
 use Exception;
 
@@ -231,6 +232,57 @@ class HistoriaController {
             $pdo = Database::conectar();
             self::asegurarEsquemaHistorias($pdo);
             CitaColaCheckInService::asegurarEsquemaCola($pdo);
+
+            // Parsear exámenes antes de refinar para incluir sus observaciones en el mismo lote de Gemini
+            $examenes = $input['examenes'] ?? [];
+            if (is_string($examenes)) {
+                $examenes = json_decode($examenes, true) ?? [];
+            }
+            if (!is_array($examenes)) {
+                $examenes = [];
+            }
+
+            // Refinamiento clínico con Gemini (ortografía, gramática y terminología médica)
+            $loteTextos = [
+                'motivo_consulta'         => $motivoConsulta,
+                'antecedentes_personales' => $input['antecedentes_personales'] ?? '',
+                'habitos_psicobiologicos' => $input['habitos_psicobiologicos'] ?? '',
+                'antecedentes_familiares' => $input['antecedentes_familiares'] ?? '',
+                'antecedentes_quirurgicos'=> $input['antecedentes_quirurgicos'] ?? '',
+                'examen_mamario'          => $input['examen_mamario'] ?? '',
+                'examen_pelvico'          => $input['examen_pelvico'] ?? '',
+                'diagnostico'             => $diagnostico,
+                'plan_medico'             => $input['plan_medico'] ?? '',
+                'tratamiento'             => $input['tratamiento'] ?? '',
+                'notas'                   => $input['notas'] ?? '',
+            ];
+
+            foreach ($examenes as $idx => $ex) {
+                if (is_array($ex)) {
+                    $obsEx = trim((string)($ex['observaciones'] ?? $ex['descripcion_solicitud'] ?? ''));
+                    if ($obsEx !== '') {
+                        $loteTextos['examen_obs_' . $idx] = $obsEx;
+                    }
+                }
+            }
+
+            $refinados = GeminiClinicalRefiner::refinarCamposLote($loteTextos, $pdo);
+
+            $motivoFinal     = trim((string)($refinados['motivo_consulta'] ?? $motivoConsulta)) ?: $motivoConsulta;
+            $diagnosticoFinal= trim((string)($refinados['diagnostico'] ?? $diagnostico)) ?: $diagnostico;
+
+            $valONull = static function (?string $v): ?string {
+                $t = trim((string)$v);
+                return $t !== '' ? $t : null;
+            };
+
+            foreach ($examenes as $idx => &$ex) {
+                if (is_array($ex) && isset($refinados['examen_obs_' . $idx])) {
+                    $ex['observaciones'] = $refinados['examen_obs_' . $idx];
+                }
+            }
+            unset($ex);
+
             $pdo->beginTransaction();
 
             // Si no vino cita_id explícito, buscar cita activa del día de hoy para ese paciente y médico
@@ -271,7 +323,7 @@ class HistoriaController {
                 }
             }
 
-            // 2. Insertar Historia Clínica
+            // 2. Insertar Historia Clínica (con textos refinados por Gemini)
             $sqlHist = "INSERT INTO gm_historias_medicas (
                 paciente_id, medico_id, cita_id, motivo_consulta,
                 antecedentes_personales, habitos_psicobiologicos, antecedentes_familiares, antecedentes_quirurgicos,
@@ -293,11 +345,11 @@ class HistoriaController {
                 ':pac'          => $pacienteId,
                 ':med'          => $medicoId,
                 ':cita'         => $citaId,
-                ':motivo'       => $motivoConsulta,
-                ':ant_pers'     => $input['antecedentes_personales'] ?? null,
-                ':habitos'      => $input['habitos_psicobiologicos'] ?? null,
-                ':ant_fam'      => $input['antecedentes_familiares'] ?? null,
-                ':ant_quir'     => $input['antecedentes_quirurgicos'] ?? null,
+                ':motivo'       => $motivoFinal,
+                ':ant_pers'     => $valONull($refinados['antecedentes_personales'] ?? null),
+                ':habitos'      => $valONull($refinados['habitos_psicobiologicos'] ?? null),
+                ':ant_fam'      => $valONull($refinados['antecedentes_familiares'] ?? null),
+                ':ant_quir'     => $valONull($refinados['antecedentes_quirurgicos'] ?? null),
                 ':menarquia'    => $input['menarquia'] ?? null,
                 ':sexarquia'    => $input['sexarquia'] ?? null,
                 ':ciclos'       => $input['ciclos_menstruales'] ?? null,
@@ -312,12 +364,12 @@ class HistoriaController {
                 ':papanicolaou' => $input['papanicolaou'] ?? null,
                 ':tension'      => $input['tension_arterial'] ?? null,
                 ':fc'           => $input['frecuencia_cardiaca'] ?? null,
-                ':ex_mamario'   => $input['examen_mamario'] ?? null,
-                ':ex_pelvico'   => $input['examen_pelvico'] ?? null,
-                ':diagnostico'  => $diagnostico,
-                ':plan'         => $input['plan_medico'] ?? null,
-                ':tratamiento'  => $input['tratamiento'] ?? null,
-                ':notas'        => $input['notas'] ?? null
+                ':ex_mamario'   => $valONull($refinados['examen_mamario'] ?? null),
+                ':ex_pelvico'   => $valONull($refinados['examen_pelvico'] ?? null),
+                ':diagnostico'  => $diagnosticoFinal,
+                ':plan'         => $valONull($refinados['plan_medico'] ?? null),
+                ':tratamiento'  => $valONull($refinados['tratamiento'] ?? null),
+                ':notas'        => $valONull($refinados['notas'] ?? null),
             ]);
 
             $historiaId = (int)$pdo->lastInsertId();
@@ -329,11 +381,6 @@ class HistoriaController {
                 ->execute([':hash' => $hashValidacion, ':id' => $historiaId]);
 
             // 3. Registrar Exámenes Complementarios
-            $examenes = $input['examenes'] ?? [];
-            if (is_string($examenes)) {
-                $examenes = json_decode($examenes, true) ?? [];
-            }
-
             if (!empty($examenes) && is_array($examenes)) {
                 $sqlExam = "INSERT INTO gm_historias_examenes 
                     (historia_id, paciente_id, medico_id, tipo_examen, descripcion_solicitud, resultado, estado_examen, archivo_adjunto_url) 

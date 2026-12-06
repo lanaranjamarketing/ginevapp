@@ -1,6 +1,7 @@
 <?php
 namespace App\Controllers;
 
+use App\Services\GeminiClinicalRefiner;
 use Exception;
 
 class AudioController {
@@ -8,8 +9,8 @@ class AudioController {
     /**
      * POST /api/transcribir-audio
      * Recibe un archivo de audio (multipart/form-data campo 'audio', ej. .m4a, .mp3, .wav, .ogg, .webm)
-     * o en base64 ('audio_base64' + 'filename'), lo transcribe con Whisper (OpenAI o Groq)
-     * y retorna {"status": "success", "texto": "..."}.
+     * o en base64 ('audio_base64' + 'filename'), lo transcribe con Whisper (Groq u OpenAI)
+     * y refina la ortografía y terminología médica con Gemini.
      */
     public static function transcribir($input = []) {
         $rutaTemporal = null;
@@ -84,23 +85,34 @@ class AudioController {
                 return;
             }
 
-            // 2. Configurar proveedor Whisper (OpenAI por defecto, o Groq si está configurado)
-            $openAiKey = trim((string)(getenv('OPENAI_API_KEY') ?: ($_ENV['OPENAI_API_KEY'] ?? '')));
-            $groqKey   = trim((string)(getenv('GROQ_API_KEY') ?: ($_ENV['GROQ_API_KEY'] ?? '')));
+            // 2. Leer configuración desde gm_configuracion (con fallback a variables de entorno)
+            $cfgIa     = GeminiClinicalRefiner::obtenerConfiguracion();
+            $provider  = strtolower(trim((string)($cfgIa['whisper_provider'] ?? 'auto')));
+            $openAiKey = trim((string)($cfgIa['openai_api_key'] ?? ''));
+            $groqKey   = trim((string)($cfgIa['groq_api_key'] ?? ''));
+            $customMod = trim((string)($cfgIa['whisper_model'] ?? ''));
 
-            if ($openAiKey !== '') {
+            if ($provider === 'groq' && $groqKey !== '') {
+                $apiUrl = 'https://api.groq.com/openai/v1/audio/transcriptions';
+                $apiKey = $groqKey;
+                $modelo = $customMod !== '' ? $customMod : 'whisper-large-v3';
+            } elseif ($provider === 'openai' && $openAiKey !== '') {
                 $apiUrl = 'https://api.openai.com/v1/audio/transcriptions';
                 $apiKey = $openAiKey;
-                $modelo = trim((string)(getenv('WHISPER_MODEL') ?: 'whisper-1'));
+                $modelo = $customMod !== '' ? $customMod : 'whisper-1';
             } elseif ($groqKey !== '') {
                 $apiUrl = 'https://api.groq.com/openai/v1/audio/transcriptions';
                 $apiKey = $groqKey;
-                $modelo = trim((string)(getenv('WHISPER_MODEL') ?: 'whisper-large-v3'));
+                $modelo = $customMod !== '' ? $customMod : 'whisper-large-v3';
+            } elseif ($openAiKey !== '') {
+                $apiUrl = 'https://api.openai.com/v1/audio/transcriptions';
+                $apiKey = $openAiKey;
+                $modelo = $customMod !== '' ? $customMod : 'whisper-1';
             } else {
                 http_response_code(500);
                 echo json_encode([
                     "status"  => "error",
-                    "mensaje" => "Falta configurar OPENAI_API_KEY o GROQ_API_KEY en las variables de entorno del servidor."
+                    "mensaje" => "Falta configurar GROQ_API_KEY o OPENAI_API_KEY en el Dashboard Master o en el servidor."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
@@ -154,10 +166,13 @@ class AudioController {
             }
 
             $textoTranscrito = trim((string)($data['text'] ?? ''));
+            $campoContexto   = trim((string)($input['campo'] ?? $_POST['campo'] ?? 'nota clínica'));
+            $textoRefinado   = GeminiClinicalRefiner::refinarTextoIndividual($textoTranscrito, $campoContexto);
 
             echo json_encode([
-                "status" => "success",
-                "texto"  => $textoTranscrito,
+                "status"      => "success",
+                "texto"       => $textoRefinado,
+                "texto_crudo" => $textoTranscrito,
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {

@@ -80,6 +80,9 @@ if (file_exists(__DIR__ . '/../src/Controllers/CitaFinanciamientoService.php')) 
     require_once __DIR__ . '/../src/Controllers/CitaFinanciamientoService.php';
 }
 require_once __DIR__ . '/../src/Controllers/CitaController.php';
+if (file_exists(__DIR__ . '/../src/Services/GeminiClinicalRefiner.php')) {
+    require_once __DIR__ . '/../src/Services/GeminiClinicalRefiner.php';
+}
 require_once __DIR__ . '/../src/Controllers/HistoriaController.php';
 require_once __DIR__ . '/../src/Controllers/AudioController.php';
 require_once __DIR__ . '/../src/Controllers/ArchivoController.php';
