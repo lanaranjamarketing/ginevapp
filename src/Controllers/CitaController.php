@@ -16,6 +16,36 @@ if (file_exists(__DIR__ . '/FinanzaServicioController.php')) {
 class CitaController {
 
     /**
+     * Normaliza archivo_adjunto_url cuando viene como cadena simple o como JSON array.
+     */
+    private static function extraerListaArchivosExamen(?string $raw): array {
+        $val = trim((string)$raw);
+        if ($val === '' || strtolower($val) === 'null') {
+            return [];
+        }
+
+        if ($val[0] === '[') {
+            $decoded = json_decode($val, true);
+            if (is_array($decoded)) {
+                $rutas = [];
+                foreach ($decoded as $item) {
+                    if (is_string($item) && trim($item) !== '') {
+                        $rutas[] = trim($item);
+                    } elseif (is_array($item)) {
+                        $u = trim((string)($item['url'] ?? $item['ruta'] ?? $item['path'] ?? ''));
+                        if ($u !== '') {
+                            $rutas[] = $u;
+                        }
+                    }
+                }
+                return array_values(array_unique($rutas));
+            }
+        }
+
+        return [$val];
+    }
+
+    /**
      * GET /api/citas
      * Lista las citas médicas con datos del paciente, médico, servicios,
      * estado de financiamiento, estado de prepago/cobro, tiempos de atención,
@@ -181,7 +211,6 @@ class CitaController {
                            resultado,
                            COALESCE(NULLIF(estado_examen, ''), 'Pendiente') AS estatus,
                            estado_examen,
-                           archivo_adjunto_url AS archivo_url,
                            archivo_adjunto_url
                     FROM gm_historias_examenes
                     WHERE historia_id IN ($placeholders)
@@ -189,6 +218,13 @@ class CitaController {
                 ");
                 $stmtEx->execute(array_values($historiasIds));
                 while ($exRow = $stmtEx->fetch(PDO::FETCH_ASSOC)) {
+                    $archivosLista = self::extraerListaArchivosExamen($exRow['archivo_adjunto_url'] ?? null);
+                    $primeraUrl = !empty($archivosLista) ? $archivosLista[0] : '';
+
+                    $exRow['archivo_url']       = $primeraUrl;
+                    $exRow['archivos']          = $archivosLista;
+                    $exRow['archivos_adjuntos'] = $archivosLista;
+
                     $hKey = (int)$exRow['historia_id'];
                     $examenesPorHistoria[$hKey][] = $exRow;
                 }
