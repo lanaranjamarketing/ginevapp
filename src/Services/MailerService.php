@@ -127,8 +127,8 @@ class MailerService
             $cfg = self::obtenerConfigSmtp($override);
 
             $host      = trim($cfg['smtp_host'] ?? '');
-            $port      = (int)($cfg['smtp_port'] ?? 465);
-            $enc       = strtolower(trim($cfg['smtp_encryption'] ?? 'ssl'));
+            $port      = (int)($cfg['smtp_port'] ?? 587);
+            $enc       = strtolower(trim($cfg['smtp_encryption'] ?? 'tls'));
             $user      = trim($cfg['smtp_user'] ?? '');
             $pass      = (string)($cfg['smtp_pass'] ?? '');
             $fromEmail = trim($cfg['smtp_from_email'] ?? $user);
@@ -142,61 +142,122 @@ class MailerService
                 return ['ok' => false, 'error' => 'Correo destino inválido.'];
             }
 
-            if (!function_exists('curl_init')) {
-                return ['ok' => false, 'error' => 'La extensión cURL no está habilitada en PHP.'];
+            if ($fromEmail === '' || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
+                $fromEmail = $user;
             }
 
-            $scheme = ($enc === 'ssl' || $port === 465) ? 'smtps' : 'smtp';
-            $url = "{$scheme}://{$host}:{$port}";
-
-            $encodedSubject  = '=?UTF-8?B?' . base64_encode($asunto) . '?=';
-            $encodedFromName = '=?UTF-8?B?' . base64_encode($fromName) . '?=';
-            $fromHeader      = $fromEmail ?: $user;
-
-            $rawMessage = implode("\r\n", [
-                "Date: " . date('r'),
-                "From: {$encodedFromName} <{$fromHeader}>",
-                "To: <{$destinatario}>",
-                "Subject: {$encodedSubject}",
-                "MIME-Version: 1.0",
-                "Content-Type: text/html; charset=UTF-8",
-                "Content-Transfer-Encoding: base64",
-                "",
-                chunk_split(base64_encode($htmlBody)),
+            $protocol = ($enc === 'ssl' || $port === 465) ? 'ssl://' : 'tcp://';
+            $context = stream_context_create([
+                'ssl' => [
+                    'verify_peer'       => false,
+                    'verify_peer_name'  => false,
+                    'allow_self_signed' => true,
+                ],
             ]);
 
-            $stream = fopen('php://temp', 'r+');
-            fwrite($stream, $rawMessage);
-            rewind($stream);
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $url);
-            curl_setopt($ch, CURLOPT_MAIL_FROM, "<{$fromHeader}>");
-            curl_setopt($ch, CURLOPT_MAIL_RCPT, ["<{$destinatario}>"]);
-            curl_setopt($ch, CURLOPT_USERNAME, $user);
-            curl_setopt($ch, CURLOPT_PASSWORD, $pass);
-            curl_setopt($ch, CURLOPT_READDATA, $stream);
-            curl_setopt($ch, CURLOPT_UPLOAD, true);
-            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 15);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-
-            if ($enc === 'tls' && $scheme === 'smtp') {
-                curl_setopt($ch, CURLOPT_USE_SSL, CURLUSESSL_ALL);
+            $errno = 0;
+            $errstr = '';
+            $socket = @stream_socket_client($protocol . $host . ':' . $port, $errno, $errstr, 8, STREAM_CLIENT_CONNECT, $context);
+            if (!$socket) {
+                return ['ok' => false, 'error' => "No se pudo conectar a {$host}:{$port} — {$errstr} (Código {$errno})"];
             }
 
-            $ok = curl_exec($ch);
-            $curlErr = curl_error($ch);
-            $curlErrno = curl_errno($ch);
-            curl_close($ch);
-            fclose($stream);
+            stream_set_timeout($socket, 8);
 
-            if ($ok === false) {
-                return [
-                    'ok' => false,
-                    'error' => "Error SMTP ({$host}:{$port} / {$enc}): [{$curlErrno}] {$curlErr}"
-                ];
+            $read = static function () use ($socket): string {
+                $data = '';
+                while (($line = fgets($socket, 515)) !== false) {
+                    $data .= $line;
+                    if (isset($line[3]) && $line[3] === ' ') {
+                        break;
+                    }
+                }
+                return $data;
+            };
+
+            $cmd = static function (string $command) use ($socket, $read): string {
+                fwrite($socket, $command . "\r\n");
+                return $read();
+            };
+
+            $banner = $read();
+            if (strpos($banner, '220') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Respuesta inicial SMTP inesperada: ' . trim($banner)];
+            }
+
+            $ehloHost = 'api.ginevapp.com';
+            $ehlo = $cmd("EHLO {$ehloHost}");
+            if (strpos($ehlo, '250') !== 0) {
+                $cmd("HELO {$ehloHost}");
+            }
+
+            if ($enc === 'tls' && $protocol === 'tcp://') {
+                $tlsRes = $cmd("STARTTLS");
+                if (strpos($tlsRes, '220') !== 0) {
+                    fclose($socket);
+                    return ['ok' => false, 'error' => 'STARTTLS rechazado: ' . trim($tlsRes)];
+                }
+                if (!@stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
+                    fclose($socket);
+                    return ['ok' => false, 'error' => 'Error negociando cifrado TLS con ' . $host];
+                }
+                $cmd("EHLO {$ehloHost}");
+            }
+
+            $auth = $cmd("AUTH LOGIN");
+            if (strpos($auth, '334') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'AUTH LOGIN no soportado: ' . trim($auth)];
+            }
+
+            $uRes = $cmd(base64_encode($user));
+            if (strpos($uRes, '334') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Usuario SMTP rechazado: ' . trim($uRes)];
+            }
+
+            $pRes = $cmd(base64_encode($pass));
+            if (strpos($pRes, '235') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Contraseña / Clave de Aplicación SMTP incorrecta: ' . trim($pRes)];
+            }
+
+            $mailFrom = $cmd("MAIL FROM:<{$fromEmail}>");
+            if (strpos($mailFrom, '250') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Remitente (MAIL FROM) rechazado: ' . trim($mailFrom)];
+            }
+
+            $rcptTo = $cmd("RCPT TO:<{$destinatario}>");
+            if (strpos($rcptTo, '250') !== 0 && strpos($rcptTo, '251') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Destinatario (RCPT TO) rechazado: ' . trim($rcptTo)];
+            }
+
+            $data = $cmd("DATA");
+            if (strpos($data, '354') !== 0) {
+                fclose($socket);
+                return ['ok' => false, 'error' => 'Comando DATA rechazado: ' . trim($data)];
+            }
+
+            $headers = [
+                'Date: ' . date('r'),
+                'From: =?UTF-8?B?' . base64_encode($fromName) . "?= <{$fromEmail}>",
+                "To: <{$destinatario}>",
+                'Subject: =?UTF-8?B?' . base64_encode($asunto) . '?=',
+                'MIME-Version: 1.0',
+                'Content-Type: text/html; charset=UTF-8',
+                'Content-Transfer-Encoding: base64',
+            ];
+
+            $payload = implode("\r\n", $headers) . "\r\n\r\n" . chunk_split(base64_encode($htmlBody)) . "\r\n.";
+            $sent = $cmd($payload);
+            $cmd("QUIT");
+            fclose($socket);
+
+            if (strpos($sent, '250') !== 0) {
+                return ['ok' => false, 'error' => 'El servidor no confirmó el envío: ' . trim($sent)];
             }
 
             return ['ok' => true];
