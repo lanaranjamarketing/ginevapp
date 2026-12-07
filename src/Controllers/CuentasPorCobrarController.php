@@ -21,11 +21,6 @@ class CuentasPorCobrarController {
         return 7;
     }
 
-    /**
-     * Lee los métodos de cobro configurados por el titular:
-     * 1) Prioriza gm_medico_meta (meta_key = 'metodos_cobro').
-     * 2) Respalda con gm_usuarios_extendidos.metodos_cobro si existiera.
-     */
     public static function obtenerMetodosCobroMedico(PDO $pdo, int $titularId): array {
         if ($titularId <= 0) {
             return [];
@@ -47,9 +42,7 @@ class CuentasPorCobrarController {
                     return $decoded;
                 }
             }
-        } catch (Exception $e) {
-            // Continuar al fallback
-        }
+        } catch (Exception $e) {}
 
         try {
             $stmtExt = $pdo->prepare("
@@ -66,23 +59,11 @@ class CuentasPorCobrarController {
                     return $decoded;
                 }
             }
-        } catch (Exception $e) {
-            // Columna opcional
-        }
+        } catch (Exception $e) {}
 
         return [];
     }
 
-    /**
-     * Crea una cuenta por cobrar en cabecera (gm_cuentas_por_cobrar) junto con
-     * sus cuotas individuales en detalle (gm_cuentas_por_cobrar_cuotas).
-     *
-     * Regla de negocio:
-     *  - Al agendar la cita, TODAS las cuotas nacen en estado 'pendiente' (haber_usd = 0.00).
-     *  - Cuota 1: vence hoy mismo ($fechaCredito) antes de que culmine el día en curso.
-     *  - Cuotas intermedias (2 .. N-1): cada semana ($diasPaso) desde $fechaCredito.
-     *  - Última cuota (N): día de asistencia a la consulta ($fechaCita), si está definida.
-     */
     public static function crearCuentaPorCobrarConCuotas(PDO $pdo, array $datos): int {
         $titularId    = (int)($datos['titular_id'] ?? $datos['medico_id'] ?? 0);
         $deudorId     = (int)($datos['deudor_id'] ?? $datos['paciente_id'] ?? 0);
@@ -96,8 +77,6 @@ class CuentasPorCobrarController {
         $frecuencia   = trim((string)($datos['frecuencia_cuotas'] ?? 'semanal')) ?: 'semanal';
         $debeUsd      = round((float)($datos['debe_usd'] ?? 0), 2);
 
-        // Ninguna cuota se da por pagada al momento de agendar: el paciente debe reportar
-        // la 1ra cuota antes de finalizar el día en curso y el médico aprobarla.
         $haberInicial = 0.00;
         $saldoUsd     = $debeUsd;
 
@@ -117,14 +96,11 @@ class CuentasPorCobrarController {
                 : $cuotaBase;
 
             if ($i === 1) {
-                // 1ra cuota: vence hoy mismo (antes de que termine el día en curso)
                 $fechaVenc = $fechaCredito;
                 $proximaFechaVenc = $fechaVenc;
             } elseif ($i === $numCuotas && $fechaCita !== '' && strtotime($fechaCita) !== false) {
-                // Última cuota: se paga el día de asistencia a la consulta
                 $fechaVenc = date('Y-m-d', strtotime($fechaCita));
             } else {
-                // Cuotas intermedias: cada semana desde la creación
                 $offsetDias = ($i - 1) * $diasPaso;
                 $fechaVenc  = date('Y-m-d', strtotime($fechaCredito . " +{$offsetDias} days"));
             }
@@ -197,10 +173,6 @@ class CuentasPorCobrarController {
         return $cuentaId;
     }
 
-    /**
-     * Sincroniza la fecha de vencimiento de la última cuota (día de consulta)
-     * cuando el paciente o médico modifica la fecha de una cita financiada.
-     */
     public static function actualizarFechaConsultaCita(PDO $pdo, int $citaId, string $nuevaFechaCita): void {
         if ($citaId <= 0 || trim($nuevaFechaCita) === '') {
             return;
@@ -245,11 +217,6 @@ class CuentasPorCobrarController {
         }
     }
 
-    /**
-     * Consolida todas las transacciones del Libro Diario (gm_finanzas) vinculadas a un mismo
-     * servicio financiado (cuenta_cobrar_id) para emitir una sola factura en Bolívares (Bs)
-     * reflejando cada cuota dentro de la factura y sumando el total en Bs.
-     */
     public static function obtenerDetalleFacturacionConsolidada(PDO $pdo, int $finanzaId): array {
         $stmtFin = $pdo->prepare("SELECT * FROM gm_finanzas WHERE id = :id LIMIT 1");
         $stmtFin->execute([':id' => $finanzaId]);
@@ -265,7 +232,6 @@ class CuentasPorCobrarController {
 
         $cuentaId = !empty($mov['cuenta_cobrar_id']) ? (int)$mov['cuenta_cobrar_id'] : 0;
         if ($cuentaId <= 0) {
-            // Transacción ordinaria de contado (1 solo movimiento)
             return [
                 'es_financiado'    => false,
                 'habilitado'       => true,
@@ -332,10 +298,6 @@ class CuentasPorCobrarController {
         ];
     }
 
-    /**
-     * Aplica un abono aprobado en USD sobre las cuotas detalle (FIFO) y sincroniza
-     * cuotas_pagadas y fecha_vencimiento en gm_cuentas_por_cobrar.
-     */
     private static function aplicarPagoACuotasDetalle(
         PDO $pdo,
         int $cuentaId,
@@ -437,10 +399,6 @@ class CuentasPorCobrarController {
         ];
     }
 
-    /**
-     * Construye el cronograma de cuotas usando las filas reales de gm_cuentas_por_cobrar_cuotas
-     * (y cruzando con reportes en revisión/rechazados de gm_pagos_cuotas).
-     */
     public static function construirCronogramaDesdeCuotas(
         array $cuenta,
         array $cuotasDetalle,
@@ -529,9 +487,11 @@ class CuentasPorCobrarController {
                 ];
             }
 
-            $etiqueta = ($num === 1)
-                ? "Cuota 1 de {$tot} (Hoy antes de finalizar el día)"
-                : (($num === $tot && $tot > 1) ? "Cuota {$num} de {$tot} (Día de consulta)" : "Cuota {$num} de {$tot}");
+            $etiqueta = ($tot === 1)
+                ? "Pago completo del servicio"
+                : (($num === 1)
+                    ? "Cuota 1 de {$tot} (Hoy antes de finalizar el día)"
+                    : (($num === $tot && $tot > 1) ? "Cuota {$num} de {$tot} (Día de consulta)" : "Cuota {$num} de {$tot}"));
 
             $cronograma[] = [
                 'cuota_numero'      => $num,
@@ -556,7 +516,7 @@ class CuentasPorCobrarController {
     }
 
     /**
-     * GET /api/finanzas/cuentas-por-cobrar?titular_id=X&deudor_id=Y (acepta también medico_id / paciente_id)
+     * GET /api/finanzas/cuentas-por-cobrar
      */
     public static function listarCuentasPorCobrar() {
         try {
@@ -684,6 +644,9 @@ class CuentasPorCobrarController {
 
     /**
      * POST /api/finanzas/cuentas-por-cobrar/reportar-pago
+     * Soporta:
+     *  - Abono de cuota financiada (enviando cuenta_id > 0)
+     *  - Prepago completo de cita de contado (enviando cita_id > 0 aunque cuenta_id sea 0)
      */
     public static function reportarPagoCuotaPaciente($input = null) {
         try {
@@ -694,6 +657,7 @@ class CuentasPorCobrarController {
             }
 
             $cuentaId   = (int)($input['cuenta_id'] ?? 0);
+            $citaId     = (int)($input['cita_id'] ?? 0);
             $deudorId   = (int)($input['deudor_id'] ?? $input['paciente_id'] ?? 0);
             $cuotaNum   = max(1, (int)($input['cuota_numero'] ?? 1));
             $metodoPago = trim((string)($input['metodo_pago'] ?? 'Pago Móvil'));
@@ -703,14 +667,54 @@ class CuentasPorCobrarController {
             $obsPac     = trim((string)($input['observaciones'] ?? ''));
             $fechaPago  = !empty($input['fecha_pago']) ? substr(trim((string)$input['fecha_pago']), 0, 10) : date('Y-m-d');
 
-            if ($cuentaId <= 0 || $referencia === '') {
+            if (($cuentaId <= 0 && $citaId <= 0) || $referencia === '') {
                 http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "La cuenta por pagar y el número de referencia son obligatorios."], JSON_UNESCAPED_UNICODE);
+                echo json_encode(["status" => "error", "mensaje" => "La cuenta o cita y el número de referencia son obligatorios."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
             $pdo = Database::conectar();
             FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
+
+            // Si viene desde una cita de contado sin cuenta_id previo, buscar o crear la cuenta 1/1
+            if ($cuentaId <= 0 && $citaId > 0) {
+                $stmtCita = $pdo->prepare("SELECT * FROM gm_citas WHERE id = :cid LIMIT 1");
+                $stmtCita->execute([':cid' => $citaId]);
+                $citaRow = $stmtCita->fetch(PDO::FETCH_ASSOC);
+
+                if (!$citaRow) {
+                    http_response_code(404);
+                    echo json_encode(["status" => "error", "mensaje" => "Cita médica no encontrada."], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+
+                $stmtExistCxc = $pdo->prepare("SELECT id FROM gm_cuentas_por_cobrar WHERE cita_id = :cid ORDER BY id DESC LIMIT 1");
+                $stmtExistCxc->execute([':cid' => $citaId]);
+                $cuentaId = (int)$stmtExistCxc->fetchColumn();
+
+                if ($cuentaId <= 0) {
+                    $montoCitaUsd = round((float)($citaRow['total_usd'] ?? $citaRow['monto_usd'] ?? $input['monto_usd'] ?? 0), 2);
+                    if ($montoCitaUsd <= 0) {
+                        http_response_code(400);
+                        echo json_encode(["status" => "error", "mensaje" => "La cita no tiene un monto válido para prepagar."], JSON_UNESCAPED_UNICODE);
+                        return;
+                    }
+
+                    $procDesc = trim((string)($citaRow['procedimiento'] ?? $citaRow['motivo'] ?? 'Consulta Médica'));
+                    $cuentaId = self::crearCuentaPorCobrarConCuotas($pdo, [
+                        'titular_id'        => (int)$citaRow['medico_id'],
+                        'deudor_id'         => (int)$citaRow['paciente_id'],
+                        'cita_id'           => $citaId,
+                        'origen'            => 'prepago_cita',
+                        'descripcion'       => 'Prepago Cita: ' . $procDesc,
+                        'fecha_credito'     => date('Y-m-d'),
+                        'fecha_cita'        => (string)($citaRow['fecha_cita'] ?? date('Y-m-d')),
+                        'cantidad_cuotas'   => 1,
+                        'frecuencia_cuotas' => 'contado',
+                        'debe_usd'          => $montoCitaUsd,
+                    ]);
+                }
+            }
 
             $stmtCxc = $pdo->prepare("SELECT * FROM gm_cuentas_por_cobrar WHERE id = :id LIMIT 1");
             $stmtCxc->execute([':id' => $cuentaId]);
@@ -735,9 +739,9 @@ class CuentasPorCobrarController {
             $chkDup->execute([':cid' => $cuentaId, ':cnum' => $cuotaNum]);
             $existente = $chkDup->fetch(PDO::FETCH_ASSOC);
             if ($existente) {
-                $estadoTxt = ($existente['estatus'] === 'aprobado') ? 'ya fue aprobada' : 'ya está en revisión por el consultorio';
+                $estadoTxt = ($existente['estatus'] === 'aprobado') ? 'ya fue aprobado' : 'ya está en revisión por el consultorio';
                 http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "La cuota #{$cuotaNum} {$estadoTxt}."], JSON_UNESCAPED_UNICODE);
+                echo json_encode(["status" => "error", "mensaje" => "Este pago {$estadoTxt}."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
@@ -760,7 +764,7 @@ class CuentasPorCobrarController {
 
             if ($montoUsd <= 0) {
                 http_response_code(400);
-                echo json_encode(["status" => "error", "mensaje" => "Debe indicar un monto válido para la cuota."], JSON_UNESCAPED_UNICODE);
+                echo json_encode(["status" => "error", "mensaje" => "Debe indicar un monto válido para el pago."], JSON_UNESCAPED_UNICODE);
                 return;
             }
 
@@ -826,8 +830,11 @@ class CuentasPorCobrarController {
             http_response_code(201);
             echo json_encode([
                 "status"          => "success",
-                "mensaje"         => "Reporte de pago enviado (Cuota #{$cuotaNum}). Queda en revisión por el consultorio.",
+                "mensaje"         => $totalCuotas === 1
+                    ? "Prepago de cita enviado. Queda en revisión por el consultorio."
+                    : "Reporte de pago enviado (Cuota #{$cuotaNum}). Queda en revisión por el consultorio.",
                 "reporte_id"      => (int)$pdo->lastInsertId(),
+                "cuenta_id"       => $cuentaId,
                 "comprobante_url" => $comprobanteUrl,
                 "estatus"         => "por_verificar"
             ], JSON_UNESCAPED_UNICODE);
@@ -839,7 +846,7 @@ class CuentasPorCobrarController {
     }
 
     /**
-     * GET /api/finanzas/pagos-reportados?titular_id=X&deudor_id=Y&cuenta_id=Z&estatus=por_verificar
+     * GET /api/finanzas/pagos-reportados
      */
     public static function listarPagosReportados() {
         try {
@@ -994,7 +1001,7 @@ class CuentasPorCobrarController {
 
                 echo json_encode([
                     "status"  => "success",
-                    "mensaje" => "Pago rechazado. El deudor podrá reportar nuevamente la cuota #{$rep['cuota_numero']}."
+                    "mensaje" => "Pago rechazado. El paciente podrá reportar nuevamente el comprobante."
                 ], JSON_UNESCAPED_UNICODE);
                 return;
             }
@@ -1054,8 +1061,11 @@ class CuentasPorCobrarController {
                 ':id'     => $cuentaId,
             ]);
 
-            $descBase    = trim((string)($cuenta['descripcion'] ?? 'Servicio financiado'));
-            $conceptoFin = "Cuota ({$rep['cuota_numero']}/{$totalCuotas}) - {$descBase} - {$rep['metodo_pago']} Ref: {$rep['referencia']}";
+            $descBase    = trim((string)($cuenta['descripcion'] ?? 'Servicio médico'));
+            $prefijoCuota = $totalCuotas === 1
+                ? "Pago Completo"
+                : "Cuota ({$rep['cuota_numero']}/{$totalCuotas})";
+            $conceptoFin = "{$prefijoCuota} - {$descBase} - {$rep['metodo_pago']} Ref: {$rep['referencia']}";
             $citaId      = !empty($cuenta['cita_id']) ? (int)$cuenta['cita_id'] : null;
 
             $insFin = $pdo->prepare("
@@ -1068,7 +1078,7 @@ class CuentasPorCobrarController {
                 ':med'      => (int)$cuenta['titular_id'],
                 ':pac'      => (int)$cuenta['deudor_id'],
                 ':cid'      => $citaId,
-                ':cxcid'    => $cuentaId,
+                ':cxcid'    => $totalCuotas === 1 ? null : $cuentaId,
                 ':fecha'    => $rep['fecha_pago'],
                 ':concepto' => mb_substr($conceptoFin, 0, 250),
                 ':debe'     => $montoUsd,
@@ -1095,7 +1105,7 @@ class CuentasPorCobrarController {
 
             echo json_encode([
                 "status"          => "success",
-                "mensaje"         => "Cuota #{$rep['cuota_numero']} aprobada y acreditada al Haber de Cuentas por Cobrar y al Debe de Finanzas.",
+                "mensaje"         => "Pago aprobado y acreditado en Finanzas.",
                 "finanza_id"      => $finanzaId,
                 "nuevo_saldo_usd" => $nuevoSaldoUsd,
                 "nuevo_saldo_bs"  => round($nuevoSaldoUsd * $tasaBcv, 2)

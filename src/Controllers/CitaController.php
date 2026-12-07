@@ -6,19 +6,29 @@ use PDO;
 use Exception;
 use Throwable;
 
+if (file_exists(__DIR__ . '/CuentasPorCobrarController.php')) {
+    require_once __DIR__ . '/CuentasPorCobrarController.php';
+}
+if (file_exists(__DIR__ . '/FinanzaServicioController.php')) {
+    require_once __DIR__ . '/FinanzaServicioController.php';
+}
+
 class CitaController {
 
     /**
      * GET /api/citas
      * Lista las citas médicas con datos del paciente, médico, servicios,
-     * estado de financiamiento, tiempos de atención, historia clínica (diagnóstico e informe PDF)
-     * y exámenes asociados.
+     * estado de financiamiento, estado de prepago/cobro, tiempos de atención,
+     * historia clínica (diagnóstico e informe PDF) y exámenes asociados.
      */
     public static function listar(): void {
         try {
             $pdo = Database::conectar();
             CitaColaCheckInService::asegurarEsquemaCola($pdo);
             CitaFinanciamientoService::asegurarEsquemaFinanciamiento($pdo);
+            if (class_exists(FinanzaServicioController::class)) {
+                FinanzaServicioController::asegurarEsquemaFinanciamientoYCobros($pdo);
+            }
 
             $medicoId   = isset($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
             $pacienteId = isset($_GET['paciente_id']) ? (int)$_GET['paciente_id'] : 0;
@@ -61,7 +71,6 @@ class CitaController {
                 }
             } catch (Exception $e) {}
 
-            // JOIN directo por cita_id con la última historia asociada a cada cita (compatible con MySQL/MariaDB)
             $sql = "SELECT c.*,
                            p.nombre AS paciente_nombre,
                            p.segundo_nombre AS paciente_segundo_nombre,
@@ -130,15 +139,36 @@ class CitaController {
             $stmt->execute($params);
             $citas = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-            // Recolectar todos los historia_id encontrados para traer sus exámenes en bloque
+            // Tasa BCV vigente para el modal de prepago
+            $tasaActual = 1.0000;
+            try {
+                $tasaVal = $pdo->query("SELECT tasa_usd FROM gm_tasa_bcv ORDER BY fecha DESC LIMIT 1")->fetchColumn();
+                if ($tasaVal && (float)$tasaVal > 0) {
+                    $tasaActual = (float)$tasaVal;
+                }
+            } catch (Exception $e) {}
+
+            // Recolectar IDs de citas, historias y médicos para consultas en bloque
+            $citasIds     = [];
             $historiasIds = [];
+            $medicosIds   = [];
+
             foreach ($citas as $rowCita) {
+                $cid = (int)($rowCita['id'] ?? 0);
+                if ($cid > 0) {
+                    $citasIds[$cid] = $cid;
+                }
                 $hid = (int)($rowCita['historia_id'] ?? 0);
                 if ($hid > 0) {
                     $historiasIds[$hid] = $hid;
                 }
+                $mid = (int)($rowCita['medico_id'] ?? 0);
+                if ($mid > 0) {
+                    $medicosIds[$mid] = $mid;
+                }
             }
 
+            // 1. Exámenes asociados a historias clínicas
             $examenesPorHistoria = [];
             if (!empty($historiasIds)) {
                 $placeholders = implode(',', array_fill(0, count($historiasIds), '?'));
@@ -164,8 +194,138 @@ class CitaController {
                 }
             }
 
+            // 2. Estado de cuentas por cobrar y reportes de pago por cita_id
+            $cuentasPorCita  = [];
+            $reportesPorCita = [];
+            $pagosDirectosFin = [];
+
+            if (!empty($citasIds)) {
+                $phCitas = implode(',', array_fill(0, count($citasIds), '?'));
+                $valsCitas = array_values($citasIds);
+
+                try {
+                    $stmtCxc = $pdo->prepare("
+                        SELECT *
+                        FROM gm_cuentas_por_cobrar
+                        WHERE cita_id IN ($phCitas)
+                        ORDER BY id DESC
+                    ");
+                    $stmtCxc->execute($valsCitas);
+                    $cxcRows = $stmtCxc->fetchAll(PDO::FETCH_ASSOC);
+
+                    $cxcIdsMap = [];
+                    foreach ($cxcRows as $cxcR) {
+                        $citaKey = (int)($cxcR['cita_id'] ?? 0);
+                        if ($citaKey > 0 && !isset($cuentasPorCita[$citaKey])) {
+                            $cuentasPorCita[$citaKey] = $cxcR;
+                        }
+                        $cxcIdVal = (int)($cxcR['id'] ?? 0);
+                        if ($cxcIdVal > 0 && $citaKey > 0) {
+                            $cxcIdsMap[$cxcIdVal] = $citaKey;
+                        }
+                    }
+
+                    if (!empty($cxcIdsMap)) {
+                        $phCxc = implode(',', array_fill(0, count($cxcIdsMap), '?'));
+                        $stmtRep = $pdo->prepare("
+                            SELECT *
+                            FROM gm_pagos_cuotas
+                            WHERE cuenta_id IN ($phCxc)
+                            ORDER BY id DESC
+                        ");
+                        $stmtRep->execute(array_keys($cxcIdsMap));
+                        while ($repR = $stmtRep->fetch(PDO::FETCH_ASSOC)) {
+                            $cxcK = (int)($repR['cuenta_id'] ?? 0);
+                            $citaK = $cxcIdsMap[$cxcK] ?? 0;
+                            if ($citaK > 0) {
+                                $reportesPorCita[$citaK][] = $repR;
+                            }
+                        }
+                    }
+                } catch (Exception $e) {}
+
+                // Verificar si ya existe un ingreso directo aprobado en gm_finanzas para la cita
+                try {
+                    $stmtFin = $pdo->prepare("
+                        SELECT cita_id, SUM(debe) AS total_pagado
+                        FROM gm_finanzas
+                        WHERE cita_id IN ($phCitas)
+                          AND debe > 0
+                          AND COALESCE(concepto, '') NOT LIKE '%[EGRESO]%'
+                        GROUP BY cita_id
+                    ");
+                    $stmtFin->execute($valsCitas);
+                    while ($fRow = $stmtFin->fetch(PDO::FETCH_ASSOC)) {
+                        $pagosDirectosFin[(int)$fRow['cita_id']] = round((float)$fRow['total_pagado'], 2);
+                    }
+                } catch (Exception $e) {}
+            }
+
+            // 3. Métodos de cobro por médico (para abrir el modal de prepago sin llamadas extra)
+            $metodosPorMedico = [];
+            if (!empty($medicosIds) && class_exists(CuentasPorCobrarController::class)) {
+                foreach ($medicosIds as $mId) {
+                    $metodosPorMedico[$mId] = CuentasPorCobrarController::obtenerMetodosCobroMedico($pdo, $mId);
+                }
+            }
+
             foreach ($citas as &$cita) {
-                $cita['tiene_financiamiento'] = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $cita);
+                $cid   = (int)($cita['id'] ?? 0);
+                $medId = (int)($cita['medico_id'] ?? 0);
+
+                $tieneFin = CitaFinanciamientoService::citaTieneFinanciamiento($pdo, $cita);
+                $cita['tiene_financiamiento'] = $tieneFin;
+
+                $montoTotalUsd = round((float)($cita['total_usd'] ?? $cita['monto_usd'] ?? 0), 2);
+                if ($montoTotalUsd <= 0 && !empty($cita['procedimiento']) && $medId > 0) {
+                    $resSrv = CitaFinanciamientoService::resolverServiciosCita($pdo, $medId, (string)$cita['procedimiento']);
+                    if (($resSrv['total'] ?? 0) > 0) {
+                        $montoTotalUsd = round((float)$resSrv['total'], 2);
+                        $cita['total_usd'] = number_format($montoTotalUsd, 2, '.', '');
+                        $cita['monto_usd'] = $cita['total_usd'];
+                    }
+                }
+
+                // Calcular estatus de pago / prepago de la cita
+                $cxcCita     = $cuentasPorCita[$cid] ?? null;
+                $repsCita    = $reportesPorCita[$cid] ?? [];
+                $ultimoRep   = !empty($repsCita) ? $repsCita[0] : null;
+                $pagadoFin   = $pagosDirectosFin[$cid] ?? 0.00;
+                $estatusPago = 'pendiente';
+                $motivoRech  = '';
+
+                if ($cxcCita) {
+                    $saldoCxc  = round((float)($cxcCita['saldo_usd'] ?? 0), 2);
+                    $estadoCxc = strtolower(trim((string)($cxcCita['estado'] ?? '')));
+                    if ($saldoCxc <= 0.009 || $estadoCxc === 'saldada') {
+                        $estatusPago = 'pagado';
+                    } elseif ($ultimoRep && ($ultimoRep['estatus'] ?? '') === 'por_verificar') {
+                        $estatusPago = 'por_verificar';
+                    } elseif ($ultimoRep && ($ultimoRep['estatus'] ?? '') === 'rechazado') {
+                        $estatusPago = 'rechazado';
+                        $motivoRech  = (string)($ultimoRep['motivo_rechazo'] ?? '');
+                    } elseif ((float)($cxcCita['haber_usd'] ?? 0) > 0.009) {
+                        $estatusPago = 'parcial';
+                    }
+                } elseif ($montoTotalUsd > 0 && $pagadoFin >= ($montoTotalUsd - 0.01)) {
+                    $estatusPago = 'pagado';
+                }
+
+                $estadoCitaLower = strtolower(trim((string)($cita['estado_cita'] ?? '')));
+                $esActiva = in_array($estadoCitaLower, ['reservada', 'confirmada', 'en_espera'], true);
+                $puedePrepagar = !$tieneFin
+                    && $esActiva
+                    && $montoTotalUsd > 0.009
+                    && in_array($estatusPago, ['pendiente', 'rechazado'], true);
+
+                $cita['cuenta_cobrar_id']     = $cxcCita ? (int)$cxcCita['id'] : null;
+                $cita['estatus_pago']         = $estatusPago;
+                $cita['motivo_rechazo_pago']  = $motivoRech;
+                $cita['puede_prepagar']       = $puedePrepagar;
+                $cita['tasa_bcv']             = $tasaActual;
+                $cita['monto_total_bs']       = round($montoTotalUsd * $tasaActual, 2);
+                $cita['metodos_cobro_medico'] = $metodosPorMedico[$medId] ?? [];
+
                 $durSeg = (int)($cita['duracion_segundos'] ?? 0);
                 if ($durSeg <= 0 && !empty($cita['inicio_atencion']) && !empty($cita['fin_atencion'])) {
                     $tsIni = strtotime((string)$cita['inicio_atencion']);
@@ -195,10 +355,11 @@ class CitaController {
             unset($cita);
 
             echo json_encode([
-                "status" => "success",
-                "total"  => count($citas),
-                "citas"  => $citas,
-                "data"   => $citas
+                "status"   => "success",
+                "tasa_bcv" => $tasaActual,
+                "total"    => count($citas),
+                "citas"    => $citas,
+                "data"     => $citas
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
