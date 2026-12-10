@@ -229,6 +229,7 @@ if ($uri === '/' || $uri === '/api') {
             "GET /validar-presupuesto",
             "GET /validar-factura",
             "GET /api/medico/ajustes",
+            "PUT /api/medico/ajustes",
             "POST /api/medico/perfil",
             "POST /api/medico/calendarios",
             "DELETE /api/medico/calendarios",
@@ -521,6 +522,9 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/medico/ajustes' && $method === 'GET') {
     AjustesMedicoController::obtenerTodo();
+
+} elseif ($uri === '/api/medico/ajustes' && in_array($method, ['PUT', 'POST'], true)) {
+    AjustesMedicoController::actualizarAjustes($input);
 
 } elseif ($uri === '/api/medico/perfil' && $method === 'POST') {
     AjustesMedicoController::guardarPerfil();

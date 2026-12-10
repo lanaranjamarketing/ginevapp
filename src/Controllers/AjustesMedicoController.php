@@ -315,6 +315,80 @@ class AjustesMedicoController {
     }
 
     /**
+     * PUT /api/medico/ajustes
+     * Guarda las excepciones de fechas (bloqueos de día completo, bloqueos de bloques horarios y cupos_max)
+     */
+    public static function actualizarAjustes(array $input = []) {
+        try {
+            if (empty($input)) {
+                $rawBody = file_get_contents('php://input');
+                $decoded = json_decode($rawBody, true);
+                $input = is_array($decoded) ? $decoded : $_POST;
+            }
+
+            $fuente = (isset($input['data']) && is_array($input['data']))
+                ? array_merge($input['data'], $input)
+                : $input;
+
+            $idParam = intval(
+                $fuente['medico_id']
+                ?? $fuente['user_id']
+                ?? ($_GET['medico_id'] ?? 0)
+                ?? ($fuente['perfil']['user_id'] ?? 0)
+                ?? ($fuente['perfil']['id'] ?? 0)
+            );
+
+            if ($idParam <= 0) {
+                http_response_code(400);
+                echo json_encode(["status" => "error", "mensaje" => "ID de médico requerido"], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $pdo = Database::conectar();
+            self::asegurarTablasAuxiliares($pdo);
+            $idsInfo = self::resolverIdsMedico($pdo, $idParam);
+            $medicoId = $idsInfo['principal'];
+            $todosIds = $idsInfo['todos'];
+
+            // Priorizar excepciones_fechas de la raíz si tiene datos o viene explícito; si viene vacío en raíz, revisar perfil
+            $rawExc = [];
+            if (array_key_exists('excepciones_fechas', $fuente) && !empty($fuente['excepciones_fechas'])) {
+                $rawExc = $fuente['excepciones_fechas'];
+            } elseif (isset($fuente['perfil']['excepciones_fechas']) && !empty($fuente['perfil']['excepciones_fechas'])) {
+                $rawExc = $fuente['perfil']['excepciones_fechas'];
+            } elseif (array_key_exists('excepciones_fechas', $fuente)) {
+                $rawExc = $fuente['excepciones_fechas'];
+            } elseif (isset($fuente['perfil']) && is_array($fuente['perfil']) && array_key_exists('excepciones_fechas', $fuente['perfil'])) {
+                $rawExc = $fuente['perfil']['excepciones_fechas'];
+            } elseif (array_key_exists('dias_especiales', $fuente)) {
+                $rawExc = $fuente['dias_especiales'];
+            } elseif (array_key_exists('fechas_bloqueadas', $fuente)) {
+                $rawExc = $fuente['fechas_bloqueadas'];
+            }
+
+            $excArr = self::decodificarExcepciones($rawExc);
+            $excJson = json_encode(empty($excArr) ? (object)[] : $excArr, JSON_UNESCAPED_UNICODE);
+
+            foreach ($todosIds as $idTarget) {
+                self::guardarMeta($pdo, $idTarget, 'excepciones_fechas', $excJson);
+            }
+
+            echo json_encode([
+                "status"  => "success",
+                "mensaje" => "Ajustes y bloqueos de calendario guardados correctamente.",
+                "data"    => [
+                    "medico_id"          => $medicoId,
+                    "excepciones_fechas" => empty($excArr) ? (object)[] : $excArr,
+                ]
+            ], JSON_UNESCAPED_UNICODE);
+
+        } catch (Exception $e) {
+            http_response_code(500);
+            echo json_encode(["status" => "error", "mensaje" => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        }
+    }
+
+    /**
      * GET /api/medico/avatar/ver?file=medico_X.jpg
      */
     public static function verAvatar() {
