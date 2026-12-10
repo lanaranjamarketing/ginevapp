@@ -78,6 +78,19 @@ class AjustesMedicoController {
         return preg_replace('/\D/', '', (string)$valor);
     }
 
+    private static function decodificarExcepciones($raw): array {
+        if (is_array($raw)) {
+            return $raw;
+        }
+        if (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
+        }
+        return [];
+    }
+
     /**
      * GET /api/medico/ajustes?medico_id=X
      */
@@ -118,6 +131,8 @@ class AjustesMedicoController {
             }
 
             $metas = self::obtenerMeta($pdo, $todosIds);
+
+            $excepcionesFechas = self::decodificarExcepciones($metas['excepciones_fechas'] ?? '{}');
 
             $redesFuente = $perfilBase['redes_sociales'] ?? ($metas['redes_sociales_lista'] ?? '[]');
             $redesRaw = json_decode($redesFuente, true);
@@ -212,7 +227,8 @@ class AjustesMedicoController {
                 'inicio_presupuesto'        => $inicioPresupuesto,
                 'numero_inicio_presupuesto' => $inicioPresupuesto,
                 'sedes'                     => $sedes,
-                'metodos_cobro'             => $metodosCobro
+                'metodos_cobro'             => $metodosCobro,
+                'excepciones_fechas'        => empty($excepcionesFechas) ? (object)[] : $excepcionesFechas,
             ]);
 
             $placeholdersCal = implode(',', array_fill(0, count($todosIds), '?'));
@@ -243,7 +259,8 @@ class AjustesMedicoController {
                     "ubicaciones_permitidas" => $ubicacionesPermitidas,
                     "calendarios"            => $calendarios,
                     "asistentes"             => $asistentes,
-                    "metodos_cobro"          => $metodosCobro
+                    "metodos_cobro"          => $metodosCobro,
+                    "excepciones_fechas"     => empty($excepcionesFechas) ? (object)[] : $excepcionesFechas,
                 ]
             ], JSON_UNESCAPED_UNICODE);
 
@@ -408,7 +425,7 @@ class AjustesMedicoController {
             }
 
             $idParam = intval($input['medico_id'] ?? $input['user_id'] ?? 0);
-            $seccion = trim($input['seccion'] ?? 'todo');
+            $seccion = trim($input['seccion'] ?? '');
 
             if ($idParam <= 0) {
                 http_response_code(400);
@@ -420,6 +437,37 @@ class AjustesMedicoController {
             self::asegurarTablasAuxiliares($pdo);
             $idsInfo = self::resolverIdsMedico($pdo, $idParam);
             $medicoId = $idsInfo['principal'];
+            $todosIds = $idsInfo['todos'];
+
+            // Si viene excepciones_fechas (desde el tab Mis Citas al bloquear días/horas), guardarlo siempre
+            $tieneExcepciones = array_key_exists('excepciones_fechas', $input)
+                || array_key_exists('dias_especiales', $input)
+                || array_key_exists('fechas_bloqueadas', $input);
+
+            if ($tieneExcepciones) {
+                $rawExc = $input['excepciones_fechas']
+                    ?? $input['dias_especiales']
+                    ?? $input['fechas_bloqueadas']
+                    ?? [];
+                $excArr = self::decodificarExcepciones($rawExc);
+                $excJson = json_encode(empty($excArr) ? (object)[] : $excArr, JSON_UNESCAPED_UNICODE);
+
+                foreach ($todosIds as $idTarget) {
+                    self::guardarMeta($pdo, $idTarget, 'excepciones_fechas', $excJson);
+                }
+
+                if ($seccion === '' || $seccion === 'todo' || $seccion === 'excepciones_fechas' || $seccion === 'disponibilidad') {
+                    echo json_encode([
+                        "status"  => "success",
+                        "mensaje" => "Disponibilidad y bloqueos actualizados correctamente.",
+                        "data"    => [
+                            "medico_id"          => $medicoId,
+                            "excepciones_fechas" => empty($excArr) ? (object)[] : $excArr,
+                        ]
+                    ], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+            }
 
             switch ($seccion) {
                 case 'publico':

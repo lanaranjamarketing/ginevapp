@@ -9,6 +9,76 @@ use DateInterval;
 
 class CalendarioController {
 
+    private static function resolverIdsMedico(PDO $pdo, int $idRecibido): array {
+        if ($idRecibido <= 0) {
+            return [];
+        }
+        $ids = [$idRecibido];
+        try {
+            $stmt = $pdo->prepare("SELECT id, user_id FROM gm_usuarios_extendidos WHERE user_id = ? OR id = ? LIMIT 1");
+            $stmt->execute([$idRecibido, $idRecibido]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                if (!empty($row['user_id'])) $ids[] = (int)$row['user_id'];
+                if (!empty($row['id'])) $ids[] = (int)$row['id'];
+            }
+        } catch (Exception $e) {
+            // Ignorar si no existe la tabla o falla el lookup
+        }
+        return array_values(array_unique(array_filter($ids, fn($v) => $v > 0)));
+    }
+
+    private static function obtenerExcepcionesMedico(PDO $pdo, array $idsMedico): array {
+        if (empty($idsMedico)) {
+            return [];
+        }
+        try {
+            $placeholders = implode(',', array_fill(0, count($idsMedico), '?'));
+            $stmt = $pdo->prepare("SELECT meta_value FROM gm_medico_meta WHERE medico_id IN ($placeholders) AND meta_key = 'excepciones_fechas' ORDER BY updated_at DESC, id DESC LIMIT 1");
+            $stmt->execute($idsMedico);
+            $raw = $stmt->fetchColumn();
+            if (is_string($raw) && trim($raw) !== '') {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    return $decoded;
+                }
+            }
+        } catch (Exception $e) {
+            // Si aún no existe gm_medico_meta, devolver vacío sin romper
+        }
+        return [];
+    }
+
+    private static function evaluarExcepcionFecha(array $excepciones, string $fechaStr): ?array {
+        if (isset($excepciones[$fechaStr]) && is_array($excepciones[$fechaStr])) {
+            return $excepciones[$fechaStr];
+        }
+        return null;
+    }
+
+    private static function esFechaBloqueada(?array $exc): bool {
+        if (!$exc) return false;
+        if (isset($exc['labora']) && $exc['labora'] === false) return true;
+        if (isset($exc['labora']) && (string)$exc['labora'] === '0') return true;
+        if (!empty($exc['bloqueado'])) return true;
+        if (isset($exc['estado']) && strtolower((string)$exc['estado']) === 'bloqueado') return true;
+        return false;
+    }
+
+    private static function obtenerHorasBloqueadas(?array $exc): array {
+        if (!$exc) return [];
+        $lista = $exc['horas_bloqueadas'] ?? $exc['bloques_bloqueados'] ?? [];
+        if (!is_array($lista)) return [];
+        $normalizadas = [];
+        foreach ($lista as $h) {
+            $hStr = substr(trim((string)$h), 0, 5);
+            if ($hStr !== '') {
+                $normalizadas[] = $hStr;
+            }
+        }
+        return array_values(array_unique($normalizadas));
+    }
+
     /**
      * GET /api/calendarios?medico_id=X
      */
@@ -18,8 +88,10 @@ class CalendarioController {
             $medicoId = isset($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
 
             if ($medicoId > 0) {
-                $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id = :med ORDER BY id DESC");
-                $stmt->execute([':med' => $medicoId]);
+                $ids = self::resolverIdsMedico($pdo, $medicoId);
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id IN ($placeholders) ORDER BY id DESC");
+                $stmt->execute($ids);
             } else {
                 $stmt = $pdo->query("SELECT * FROM gm_calendarios WHERE estado = 'activo' ORDER BY id DESC");
             }
@@ -130,7 +202,7 @@ class CalendarioController {
 
     /**
      * GET /api/calendarios/disponibilidad-mes?medico_id=X&anio=YYYY&mes=MM
-     * Devuelve el mapa diario del mes con estado (disponible, agotado, no_laboral) y cupos libres
+     * Devuelve el mapa diario del mes con estado (disponible, agotado, bloqueado, no_laboral) y cupos libres
      */
     public static function disponibilidadMes() {
         try {
@@ -145,8 +217,11 @@ class CalendarioController {
             }
 
             $pdo = Database::conectar();
-            $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id = :med AND estado = 'activo' LIMIT 1");
-            $stmt->execute([':med' => $medicoId]);
+            $idsMedico = self::resolverIdsMedico($pdo, $medicoId);
+            $placeholders = implode(',', array_fill(0, count($idsMedico), '?'));
+
+            $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id IN ($placeholders) AND estado = 'activo' ORDER BY id DESC LIMIT 1");
+            $stmt->execute($idsMedico);
             $cal = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if (!$cal) {
@@ -157,6 +232,7 @@ class CalendarioController {
                 return;
             }
 
+            $excepciones    = self::obtenerExcepcionesMedico($pdo, $idsMedico);
             $diasConfig     = json_decode($cal['dias_config'], true) ?? [];
             $duracionMin    = max(5, (int)($cal['duracion_bloque'] ?? 30));
             $cuposPorBloque = max(1, (int)($cal['cupos_por_bloque'] ?? 1));
@@ -166,11 +242,18 @@ class CalendarioController {
             $primerDia = sprintf('%04d-%02d-01', $anio, $mes);
             $ultimoDia = date('Y-m-t', strtotime($primerDia));
 
-            $citasStmt = $pdo->prepare("SELECT fecha_cita, COUNT(*) as total FROM gm_citas WHERE medico_id = :med AND fecha_cita BETWEEN :ini AND :fin AND estado_cita != 'cancelada' GROUP BY fecha_cita");
-            $citasStmt->execute([':med' => $medicoId, ':ini' => $primerDia, ':fin' => $ultimoDia]);
+            $paramsCitas = array_merge($idsMedico, [$primerDia, $ultimoDia]);
+            $citasStmt = $pdo->prepare("SELECT fecha_cita, hora_cita, COUNT(*) as total FROM gm_citas WHERE medico_id IN ($placeholders) AND fecha_cita BETWEEN ? AND ? AND estado_cita != 'cancelada' GROUP BY fecha_cita, hora_cita");
+            $citasStmt->execute($paramsCitas);
+
             $citasPorFecha = [];
+            $citasPorFechaHora = [];
             while ($row = $citasStmt->fetch(PDO::FETCH_ASSOC)) {
-                $citasPorFecha[$row['fecha_cita']] = (int)$row['total'];
+                $f = $row['fecha_cita'];
+                $h = substr((string)$row['hora_cita'], 0, 5);
+                $cnt = (int)$row['total'];
+                $citasPorFecha[$f] = ($citasPorFecha[$f] ?? 0) + $cnt;
+                $citasPorFechaHora[$f][$h] = ($citasPorFechaHora[$f][$h] ?? 0) + $cnt;
             }
 
             $totalDiasMes = (int)date('t', strtotime($primerDia));
@@ -181,6 +264,15 @@ class CalendarioController {
                 if ($fechaStr < $hoyStr || (!empty($preventAfter) && $fechaStr > $preventAfter)) {
                     $resultadoDias[$fechaStr] = [
                         "estado" => "no_laboral",
+                        "cupos_disponibles" => 0
+                    ];
+                    continue;
+                }
+
+                $excDia = self::evaluarExcepcionFecha($excepciones, $fechaStr);
+                if (self::esFechaBloqueada($excDia)) {
+                    $resultadoDias[$fechaStr] = [
+                        "estado"            => "bloqueado",
                         "cupos_disponibles" => 0
                     ];
                     continue;
@@ -206,20 +298,38 @@ class CalendarioController {
 
                 $modalidadRaw   = strtolower(trim((string)($configDia['modalidad'] ?? $configDia['tipo_atencion'] ?? 'horario_especifico')));
                 $esOrdenLlegada = ($modalidadRaw === 'orden_llegada' || $modalidadRaw === 'orden de llegada');
-                $ocupados       = $citasPorFecha[$fechaStr] ?? 0;
 
                 if ($esOrdenLlegada) {
                     $cuposTotales = (int)($configDia['cupos_dia'] ?? $configDia['cupos'] ?? $cuposPorBloque);
                     if ($cuposTotales <= 0) $cuposTotales = 15;
+
+                    if ($excDia && (isset($excDia['cupos_max']) || isset($excDia['cupos_dia']))) {
+                        $cuposOverride = (int)($excDia['cupos_max'] ?? $excDia['cupos_dia']);
+                        if ($cuposOverride >= 0) {
+                            $cuposTotales = $cuposOverride;
+                        }
+                    }
+
+                    $ocupados = $citasPorFecha[$fechaStr] ?? 0;
+                    $libres   = max(0, $cuposTotales - $ocupados);
                 } else {
+                    $horasBloqueadas = self::obtenerHorasBloqueadas($excDia);
                     $hIni = new DateTime($fechaStr . ' ' . ($configDia['hora_inicio'] ?? '08:00'));
                     $hFin = new DateTime($fechaStr . ' ' . ($configDia['hora_fin'] ?? '16:00'));
-                    $mins = max(0, ($hFin->getTimestamp() - $hIni->getTimestamp()) / 60);
-                    $numBloques = (int)floor($mins / $duracionMin);
-                    $cuposTotales = max(1, $numBloques) * $cuposPorBloque;
+                    $actual = clone $hIni;
+                    $intervalo = new DateInterval('PT' . $duracionMin . 'M');
+
+                    $libres = 0;
+                    while ($actual < $hFin) {
+                        $hStr = $actual->format('H:i');
+                        if (!in_array($hStr, $horasBloqueadas, true)) {
+                            $ocupadosBloque = $citasPorFechaHora[$fechaStr][$hStr] ?? 0;
+                            $libres += max(0, $cuposPorBloque - $ocupadosBloque);
+                        }
+                        $actual->add($intervalo);
+                    }
                 }
 
-                $libres = max(0, $cuposTotales - $ocupados);
                 $resultadoDias[$fechaStr] = [
                     "estado"            => $libres > 0 ? "disponible" : "agotado",
                     "modalidad"         => $esOrdenLlegada ? "orden_llegada" : "horario_especifico",
@@ -242,7 +352,7 @@ class CalendarioController {
 
     /**
      * GET /api/calendarios/disponibilidad?medico_id=X&fecha=YYYY-MM-DD
-     * Genera los bloques horarios o el cupo diario por orden de llegada
+     * Genera los bloques horarios o el cupo diario por orden de llegada respetando excepciones_fechas
      */
     public static function disponibilidad() {
         try {
@@ -256,8 +366,11 @@ class CalendarioController {
             }
 
             $pdo = Database::conectar();
-            $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id = :med AND estado = 'activo' LIMIT 1");
-            $stmt->execute([':med' => $medicoId]);
+            $idsMedico = self::resolverIdsMedico($pdo, $medicoId);
+            $placeholders = implode(',', array_fill(0, count($idsMedico), '?'));
+
+            $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id IN ($placeholders) AND estado = 'activo' ORDER BY id DESC LIMIT 1");
+            $stmt->execute($idsMedico);
             $cal = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if (!$cal) {
@@ -271,6 +384,20 @@ class CalendarioController {
                     "status"     => "success",
                     "disponible" => false,
                     "mensaje"    => "No se permiten reservas después del " . $cal['prevent_after_date'],
+                    "bloques"    => []
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+
+            $excepciones = self::obtenerExcepcionesMedico($pdo, $idsMedico);
+            $excDia      = self::evaluarExcepcionFecha($excepciones, $fecha);
+
+            if (self::esFechaBloqueada($excDia)) {
+                echo json_encode([
+                    "status"     => "success",
+                    "disponible" => false,
+                    "bloqueado"  => true,
+                    "mensaje"    => "El médico ha bloqueado la atención para esta fecha.",
                     "bloques"    => []
                 ], JSON_UNESCAPED_UNICODE);
                 return;
@@ -315,8 +442,15 @@ class CalendarioController {
                     $cuposDia = 15;
                 }
 
-                $citasDiaStmt = $pdo->prepare("SELECT COUNT(*) FROM gm_citas WHERE medico_id = :med AND fecha_cita = :fecha AND estado_cita != 'cancelada'");
-                $citasDiaStmt->execute([':med' => $medicoId, ':fecha' => $fecha]);
+                if ($excDia && (isset($excDia['cupos_max']) || isset($excDia['cupos_dia']))) {
+                    $cuposOverride = (int)($excDia['cupos_max'] ?? $excDia['cupos_dia']);
+                    if ($cuposOverride >= 0) {
+                        $cuposDia = $cuposOverride;
+                    }
+                }
+
+                $citasDiaStmt = $pdo->prepare("SELECT COUNT(*) FROM gm_citas WHERE medico_id IN ($placeholders) AND fecha_cita = ? AND estado_cita != 'cancelada'");
+                $citasDiaStmt->execute(array_merge($idsMedico, [$fecha]));
                 $ocupadosDia = (int)$citasDiaStmt->fetchColumn();
                 $libresDia   = max(0, $cuposDia - $ocupadosDia);
 
@@ -349,8 +483,10 @@ class CalendarioController {
                 return;
             }
 
-            $citasStmt = $pdo->prepare("SELECT hora_cita, COUNT(*) as ocupados FROM gm_citas WHERE medico_id = :med AND fecha_cita = :fecha AND estado_cita != 'cancelada' GROUP BY hora_cita");
-            $citasStmt->execute([':med' => $medicoId, ':fecha' => $fecha]);
+            $horasBloqueadas = self::obtenerHorasBloqueadas($excDia);
+
+            $citasStmt = $pdo->prepare("SELECT hora_cita, COUNT(*) as ocupados FROM gm_citas WHERE medico_id IN ($placeholders) AND fecha_cita = ? AND estado_cita != 'cancelada' GROUP BY hora_cita");
+            $citasStmt->execute(array_merge($idsMedico, [$fecha]));
             $ocupacionMap = [];
             while ($row = $citasStmt->fetch(PDO::FETCH_ASSOC)) {
                 $horaKey = substr($row['hora_cita'], 0, 5);
@@ -360,11 +496,17 @@ class CalendarioController {
             $bloques = [];
             $actual  = clone $horaInicio;
             $intervalo = new DateInterval('PT' . $duracionMin . 'M');
+            $algunLibre = false;
 
             while ($actual < $horaFin) {
-                $horaStr = $actual->format('H:i');
-                $ocupados = $ocupacionMap[$horaStr] ?? 0;
-                $libres   = max(0, $cuposPorBloque - $ocupados);
+                $horaStr   = $actual->format('H:i');
+                $bloqueado = in_array($horaStr, $horasBloqueadas, true);
+                $ocupados  = $ocupacionMap[$horaStr] ?? 0;
+                $libres    = $bloqueado ? 0 : max(0, $cuposPorBloque - $ocupados);
+
+                if ($libres > 0) {
+                    $algunLibre = true;
+                }
 
                 $bloques[] = [
                     "modalidad"         => "horario_especifico",
@@ -374,6 +516,7 @@ class CalendarioController {
                     "cupos_totales"     => $cuposPorBloque,
                     "cupos_ocupados"    => $ocupados,
                     "cupos_disponibles" => $libres,
+                    "bloqueado"         => $bloqueado,
                     "disponible"        => $libres > 0
                 ];
 
@@ -388,7 +531,7 @@ class CalendarioController {
                 "modalidad"     => "horario_especifico",
                 "sede"          => $sede,
                 "duracion_min"  => $duracionMin,
-                "disponible"    => true,
+                "disponible"    => $algunLibre,
                 "bloques"       => $bloques
             ], JSON_UNESCAPED_UNICODE);
 
