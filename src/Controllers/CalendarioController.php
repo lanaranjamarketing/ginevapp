@@ -58,8 +58,8 @@ class CalendarioController {
 
     private static function esFechaBloqueada(?array $exc): bool {
         if (!$exc) return false;
-        if (isset($exc['labora']) && $exc['labora'] === false) return true;
-        if (isset($exc['labora']) && (string)$exc['labora'] === '0') return true;
+        if (array_key_exists('labora', $exc) && ($exc['labora'] === false || (string)$exc['labora'] === '0')) return true;
+        if (array_key_exists('activo', $exc) && ($exc['activo'] === false || (string)$exc['activo'] === '0')) return true;
         if (!empty($exc['bloqueado'])) return true;
         if (isset($exc['estado']) && strtolower((string)$exc['estado']) === 'bloqueado') return true;
         return false;
@@ -79,6 +79,32 @@ class CalendarioController {
         return array_values(array_unique($normalizadas));
     }
 
+    private static function buscarConfigDiaSemana(array $diasConfig, DateTime $dt): ?array {
+        $diaEn = $dt->format('l');
+        $mapaEs = [
+            'Monday'    => 'Lunes',
+            'Tuesday'   => 'Martes',
+            'Wednesday' => 'Miercoles',
+            'Thursday'  => 'Jueves',
+            'Friday'    => 'Viernes',
+            'Saturday'  => 'Sabado',
+            'Sunday'    => 'Domingo',
+        ];
+        $diaEs = $mapaEs[$diaEn] ?? '';
+
+        foreach ($diasConfig as $k => $v) {
+            if (!is_array($v)) continue;
+            $kNorm = strtr(trim((string)$k), ['á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U']);
+            if (strcasecmp($kNorm, $diaEn) === 0 || ($diaEs !== '' && strcasecmp($kNorm, $diaEs) === 0)) {
+                if (array_key_exists('activo', $v) && ($v['activo'] === false || (string)$v['activo'] === '0')) {
+                    return null;
+                }
+                return $v;
+            }
+        }
+        return null;
+    }
+
     /**
      * GET /api/calendarios?medico_id=X
      */
@@ -86,9 +112,11 @@ class CalendarioController {
         try {
             $pdo = Database::conectar();
             $medicoId = isset($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
+            $excepciones = [];
 
             if ($medicoId > 0) {
                 $ids = self::resolverIdsMedico($pdo, $medicoId);
+                $excepciones = self::obtenerExcepcionesMedico($pdo, $ids);
                 $placeholders = implode(',', array_fill(0, count($ids), '?'));
                 $stmt = $pdo->prepare("SELECT * FROM gm_calendarios WHERE medico_id IN ($placeholders) ORDER BY id DESC");
                 $stmt->execute($ids);
@@ -100,12 +128,14 @@ class CalendarioController {
 
             foreach ($calendarios as &$cal) {
                 $cal['dias_config'] = json_decode($cal['dias_config'], true) ?? [];
+                $cal['excepciones_fechas'] = empty($excepciones) ? (object)[] : $excepciones;
             }
 
             echo json_encode([
-                "status" => "success",
-                "total"  => count($calendarios),
-                "data"   => $calendarios
+                "status"             => "success",
+                "total"              => count($calendarios),
+                "excepciones_fechas" => empty($excepciones) ? (object)[] : $excepciones,
+                "data"               => $calendarios
             ], JSON_UNESCAPED_UNICODE);
 
         } catch (Exception $e) {
@@ -116,7 +146,6 @@ class CalendarioController {
 
     /**
      * POST /api/calendarios
-     * Crea o actualiza el calendario del médico (máximo 1 por médico)
      */
     public static function guardar($input) {
         try {
@@ -202,7 +231,6 @@ class CalendarioController {
 
     /**
      * GET /api/calendarios/disponibilidad-mes?medico_id=X&anio=YYYY&mes=MM
-     * Devuelve el mapa diario del mes con estado (disponible, agotado, bloqueado, no_laboral) y cupos libres
      */
     public static function disponibilidadMes() {
         try {
@@ -263,7 +291,8 @@ class CalendarioController {
                 $fechaStr = sprintf('%04d-%02d-%02d', $anio, $mes, $d);
                 if ($fechaStr < $hoyStr || (!empty($preventAfter) && $fechaStr > $preventAfter)) {
                     $resultadoDias[$fechaStr] = [
-                        "estado" => "no_laboral",
+                        "estado"            => "no_laboral",
+                        "disponible"        => false,
                         "cupos_disponibles" => 0
                     ];
                     continue;
@@ -273,30 +302,26 @@ class CalendarioController {
                 if (self::esFechaBloqueada($excDia)) {
                     $resultadoDias[$fechaStr] = [
                         "estado"            => "bloqueado",
+                        "bloqueado"         => true,
+                        "disponible"        => false,
                         "cupos_disponibles" => 0
                     ];
                     continue;
                 }
 
                 $dt = new DateTime($fechaStr);
-                $diaEn = $dt->format('l');
-                $configDia = null;
-                foreach ($diasConfig as $k => $v) {
-                    if (strcasecmp($k, $diaEn) === 0) {
-                        $configDia = $v;
-                        break;
-                    }
-                }
+                $configDia = self::buscarConfigDiaSemana($diasConfig, $dt);
 
                 if (!$configDia) {
                     $resultadoDias[$fechaStr] = [
-                        "estado" => "no_laboral",
+                        "estado"            => "no_laboral",
+                        "disponible"        => false,
                         "cupos_disponibles" => 0
                     ];
                     continue;
                 }
 
-                $modalidadRaw   = strtolower(trim((string)($configDia['modalidad'] ?? $configDia['tipo_atencion'] ?? 'horario_especifico')));
+                $modalidadRaw   = strtolower(trim((string)($configDia['modalidad'] ?? $configDia['tipo_atencion'] ?? 'bloques')));
                 $esOrdenLlegada = ($modalidadRaw === 'orden_llegada' || $modalidadRaw === 'orden de llegada');
 
                 if ($esOrdenLlegada) {
@@ -332,7 +357,8 @@ class CalendarioController {
 
                 $resultadoDias[$fechaStr] = [
                     "estado"            => $libres > 0 ? "disponible" : "agotado",
-                    "modalidad"         => $esOrdenLlegada ? "orden_llegada" : "horario_especifico",
+                    "disponible"        => $libres > 0,
+                    "modalidad"         => $esOrdenLlegada ? "orden_llegada" : "bloques",
                     "cupos_disponibles" => $libres
                 ];
             }
@@ -352,7 +378,6 @@ class CalendarioController {
 
     /**
      * GET /api/calendarios/disponibilidad?medico_id=X&fecha=YYYY-MM-DD
-     * Genera los bloques horarios o el cupo diario por orden de llegada respetando excepciones_fechas
      */
     public static function disponibilidad() {
         try {
@@ -406,14 +431,7 @@ class CalendarioController {
             $dt = new DateTime($fecha);
             $diaSemanaEn = $dt->format('l');
             $diasConfig  = json_decode($cal['dias_config'], true) ?? [];
-
-            $configDia = null;
-            foreach ($diasConfig as $k => $v) {
-                if (strcasecmp($k, $diaSemanaEn) === 0) {
-                    $configDia = $v;
-                    break;
-                }
-            }
+            $configDia   = self::buscarConfigDiaSemana($diasConfig, $dt);
 
             if (!$configDia) {
                 echo json_encode([
@@ -426,7 +444,7 @@ class CalendarioController {
             }
 
             $sede           = $configDia['sede'] ?? 'Consultorio Principal';
-            $modalidadRaw   = strtolower(trim((string)($configDia['modalidad'] ?? $configDia['tipo_atencion'] ?? 'horario_especifico')));
+            $modalidadRaw   = strtolower(trim((string)($configDia['modalidad'] ?? $configDia['tipo_atencion'] ?? 'bloques')));
             $esOrdenLlegada = ($modalidadRaw === 'orden_llegada' || $modalidadRaw === 'orden de llegada');
 
             $horaInicioStr  = $configDia['hora_inicio'] ?? '08:00';

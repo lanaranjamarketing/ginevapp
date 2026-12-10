@@ -46,19 +46,23 @@ class AjustesMedicoController {
     private static function obtenerMeta(PDO $pdo, array $idsMedico): array {
         if (empty($idsMedico)) return [];
         $placeholders = implode(',', array_fill(0, count($idsMedico), '?'));
-        $stmt = $pdo->prepare("SELECT medico_id, meta_key, meta_value FROM gm_medico_meta WHERE medico_id IN ($placeholders) ORDER BY id ASC");
+        // Ordenar del más reciente al más antiguo y conservar el primero encontrado por clave
+        $stmt = $pdo->prepare("SELECT medico_id, meta_key, meta_value FROM gm_medico_meta WHERE medico_id IN ($placeholders) ORDER BY updated_at DESC, id DESC");
         $stmt->execute($idsMedico);
         $metas = [];
         while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-            $metas[$row['meta_key']] = $row['meta_value'];
+            $k = $row['meta_key'];
+            if (!array_key_exists($k, $metas)) {
+                $metas[$k] = $row['meta_value'];
+            }
         }
         return $metas;
     }
 
     private static function guardarMeta(PDO $pdo, int $medicoId, string $key, $value) {
-        $stmt = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value)
-                               VALUES (?, ?, ?)
-                               ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value)");
+        $stmt = $pdo->prepare("INSERT INTO gm_medico_meta (medico_id, meta_key, meta_value, updated_at)
+                               VALUES (?, ?, ?, NOW())
+                               ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value), updated_at = NOW()");
         $stmt->execute([$medicoId, $key, $value]);
     }
 
@@ -79,16 +83,57 @@ class AjustesMedicoController {
     }
 
     private static function decodificarExcepciones($raw): array {
-        if (is_array($raw)) {
-            return $raw;
-        }
         if (is_string($raw) && trim($raw) !== '') {
             $decoded = json_decode($raw, true);
-            if (is_array($decoded)) {
-                return $decoded;
-            }
+            $raw = is_array($decoded) ? $decoded : [];
         }
-        return [];
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $normalizado = [];
+        foreach ($raw as $fecha => $cfg) {
+            $fKey = substr(trim((string)$fecha), 0, 10);
+            if ($fKey === '' || !is_array($cfg)) continue;
+
+            $labora = true;
+            if (array_key_exists('labora', $cfg)) {
+                $labora = ($cfg['labora'] === true || $cfg['labora'] === 1 || $cfg['labora'] === '1');
+            } elseif (array_key_exists('activo', $cfg)) {
+                $labora = ($cfg['activo'] === true || $cfg['activo'] === 1 || $cfg['activo'] === '1');
+            } elseif (!empty($cfg['bloqueado'])) {
+                $labora = false;
+            }
+
+            $horasRaw = $cfg['bloques_bloqueados'] ?? $cfg['horas_bloqueadas'] ?? [];
+            $horasNorm = [];
+            if (is_array($horasRaw)) {
+                foreach ($horasRaw as $h) {
+                    $hStr = substr(trim((string)$h), 0, 5);
+                    if ($hStr !== '') $horasNorm[] = $hStr;
+                }
+            }
+            $horasNorm = array_values(array_unique($horasNorm));
+
+            $entry = [
+                'labora'             => $labora,
+                'activo'             => $labora,
+                'bloqueado'          => !$labora,
+                'bloques_bloqueados' => $horasNorm,
+                'horas_bloqueadas'   => $horasNorm,
+            ];
+
+            if (isset($cfg['cupos_max'])) {
+                $entry['cupos_max'] = (int)$cfg['cupos_max'];
+            }
+            if (isset($cfg['modalidad'])) {
+                $entry['modalidad'] = $cfg['modalidad'];
+            }
+
+            $normalizado[$fKey] = $entry;
+        }
+
+        return $normalizado;
     }
 
     /**
@@ -131,7 +176,6 @@ class AjustesMedicoController {
             }
 
             $metas = self::obtenerMeta($pdo, $todosIds);
-
             $excepcionesFechas = self::decodificarExcepciones($metas['excepciones_fechas'] ?? '{}');
 
             $redesFuente = $perfilBase['redes_sociales'] ?? ($metas['redes_sociales_lista'] ?? '[]');
@@ -424,8 +468,18 @@ class AjustesMedicoController {
                 $input = $_POST;
             }
 
-            $idParam = intval($input['medico_id'] ?? $input['user_id'] ?? 0);
-            $seccion = trim($input['seccion'] ?? '');
+            // Soportar payload plano o envuelto en 'data'
+            $fuente = (isset($input['data']) && is_array($input['data']))
+                ? array_merge($input['data'], $input)
+                : $input;
+
+            $idParam = intval(
+                $fuente['medico_id']
+                ?? $fuente['user_id']
+                ?? ($fuente['perfil']['user_id'] ?? 0)
+                ?? ($fuente['perfil']['id'] ?? 0)
+            );
+            $seccion = trim((string)($fuente['seccion'] ?? ''));
 
             if ($idParam <= 0) {
                 http_response_code(400);
@@ -439,16 +493,18 @@ class AjustesMedicoController {
             $medicoId = $idsInfo['principal'];
             $todosIds = $idsInfo['todos'];
 
-            // Si viene excepciones_fechas (desde el tab Mis Citas al bloquear días/horas), guardarlo siempre
-            $tieneExcepciones = array_key_exists('excepciones_fechas', $input)
-                || array_key_exists('dias_especiales', $input)
-                || array_key_exists('fechas_bloqueadas', $input);
+            // Buscar excepciones_fechas en raíz, dentro de data o dentro de perfil
+            $tieneExcepciones = array_key_exists('excepciones_fechas', $fuente)
+                || array_key_exists('dias_especiales', $fuente)
+                || array_key_exists('fechas_bloqueadas', $fuente)
+                || (isset($fuente['perfil']) && is_array($fuente['perfil']) && array_key_exists('excepciones_fechas', $fuente['perfil']));
 
             if ($tieneExcepciones) {
-                $rawExc = $input['excepciones_fechas']
-                    ?? $input['dias_especiales']
-                    ?? $input['fechas_bloqueadas']
-                    ?? [];
+                $rawExc = $fuente['excepciones_fechas']
+                    ?? $fuente['dias_especiales']
+                    ?? $fuente['fechas_bloqueadas']
+                    ?? ($fuente['perfil']['excepciones_fechas'] ?? []);
+
                 $excArr = self::decodificarExcepciones($rawExc);
                 $excJson = json_encode(empty($excArr) ? (object)[] : $excArr, JSON_UNESCAPED_UNICODE);
 
@@ -459,7 +515,7 @@ class AjustesMedicoController {
                 if ($seccion === '' || $seccion === 'todo' || $seccion === 'excepciones_fechas' || $seccion === 'disponibilidad') {
                     echo json_encode([
                         "status"  => "success",
-                        "mensaje" => "Disponibilidad y bloqueos actualizados correctamente.",
+                        "mensaje" => "Disponibilidad y bloqueos guardados permanentemente.",
                         "data"    => [
                             "medico_id"          => $medicoId,
                             "excepciones_fechas" => empty($excArr) ? (object)[] : $excArr,
@@ -471,13 +527,13 @@ class AjustesMedicoController {
 
             switch ($seccion) {
                 case 'publico':
-                    $avatar  = trim($input['avatar_url'] ?? '');
-                    $tagline = trim($input['tagline'] ?? '');
-                    $bio     = trim($input['bio'] ?? '');
+                    $avatar  = trim($fuente['avatar_url'] ?? '');
+                    $tagline = trim($fuente['tagline'] ?? '');
+                    $bio     = trim($fuente['bio'] ?? '');
 
                     $redesLimpias = [];
-                    if (isset($input['redes_sociales']) && is_array($input['redes_sociales'])) {
-                        foreach ($input['redes_sociales'] as $r) {
+                    if (isset($fuente['redes_sociales']) && is_array($fuente['redes_sociales'])) {
+                        foreach ($fuente['redes_sociales'] as $r) {
                             if (is_array($r) && trim($r['usuario'] ?? '') !== '') {
                                 $redesLimpias[] = [
                                     'red'     => trim($r['red'] ?? 'Instagram'),
@@ -503,18 +559,18 @@ class AjustesMedicoController {
                     break;
 
                 case 'biolink':
-                    $slug = trim($input['biolink_slug'] ?? $input['slug'] ?? '');
+                    $slug = trim($fuente['biolink_slug'] ?? $fuente['slug'] ?? '');
                     self::guardarMeta($pdo, $medicoId, 'biolink_slug', $slug);
                     $msg = "BioLink actualizado correctamente.";
                     break;
 
                 case 'personales':
-                    $nombre    = trim($input['nombre'] ?? '');
-                    $segNombre = trim($input['segundo_nombre'] ?? '');
-                    $apellido  = trim($input['apellido'] ?? '');
-                    $segApell  = trim($input['segundo_apellido'] ?? '');
-                    $sexo      = trim($input['sexo'] ?? 'Femenino');
-                    $fnac      = trim($input['fecha_nacimiento'] ?? '');
+                    $nombre    = trim($fuente['nombre'] ?? '');
+                    $segNombre = trim($fuente['segundo_nombre'] ?? '');
+                    $apellido  = trim($fuente['apellido'] ?? '');
+                    $segApell  = trim($fuente['segundo_apellido'] ?? '');
+                    $sexo      = trim($fuente['sexo'] ?? 'Femenino');
+                    $fnac      = trim($fuente['fecha_nacimiento'] ?? '');
 
                     $stmt = $pdo->prepare("
                         UPDATE gm_usuarios_extendidos
@@ -529,11 +585,11 @@ class AjustesMedicoController {
                     break;
 
                 case 'profesionales':
-                    $ocupacion    = trim($input['ocupacion'] ?? '');
-                    $universidad  = trim($input['universidad'] ?? '');
-                    $especialidad = trim($input['especialidad'] ?? '');
-                    $mpps         = trim($input['mpps'] ?? '');
-                    $cmm          = trim($input['cmm'] ?? '');
+                    $ocupacion    = trim($fuente['ocupacion'] ?? '');
+                    $universidad  = trim($fuente['universidad'] ?? '');
+                    $especialidad = trim($fuente['especialidad'] ?? '');
+                    $mpps         = trim($fuente['mpps'] ?? '');
+                    $cmm          = trim($fuente['cmm'] ?? '');
 
                     $stmt = $pdo->prepare("
                         UPDATE gm_usuarios_extendidos
@@ -551,13 +607,13 @@ class AjustesMedicoController {
                     break;
 
                 case 'fiscales':
-                    $rifTipo = trim($input['rif_tipo'] ?? 'V');
-                    $rifNum  = self::soloDigitos($input['rif_num'] ?? '');
-                    $pais    = trim($input['pais_fiscal'] ?? 'Venezuela');
-                    $estado  = trim($input['estado_fiscal'] ?? '');
-                    $dir     = trim($input['direccion_fiscal'] ?? '');
+                    $rifTipo = trim($fuente['rif_tipo'] ?? 'V');
+                    $rifNum  = self::soloDigitos($fuente['rif_num'] ?? '');
+                    $pais    = trim($fuente['pais_fiscal'] ?? 'Venezuela');
+                    $estado  = trim($fuente['estado_fiscal'] ?? '');
+                    $dir     = trim($fuente['direccion_fiscal'] ?? '');
 
-                    $inicioFactura = self::primerEnteroPositivo($input, [
+                    $inicioFactura = self::primerEnteroPositivo($fuente, [
                         'inicio_factura',
                         'numero_control',
                         'numero_inicio_factura',
@@ -566,7 +622,7 @@ class AjustesMedicoController {
                         'correlativo_factura'
                     ], 1);
 
-                    $inicioPresupuesto = self::primerEnteroPositivo($input, [
+                    $inicioPresupuesto = self::primerEnteroPositivo($fuente, [
                         'inicio_presupuesto',
                         'numero_inicio_presupuesto',
                         'inicioPresupuesto',
@@ -594,8 +650,8 @@ class AjustesMedicoController {
                 case 'bancarios':
                 case 'metodos_cobro':
                     $metodosLimpios = [];
-                    if (isset($input['metodos_cobro']) && is_array($input['metodos_cobro'])) {
-                        foreach ($input['metodos_cobro'] as $m) {
+                    if (isset($fuente['metodos_cobro']) && is_array($fuente['metodos_cobro'])) {
+                        foreach ($fuente['metodos_cobro'] as $m) {
                             if (!is_array($m)) continue;
                             $tipo         = trim($m['tipo'] ?? 'pago_movil');
                             $banco        = trim($m['banco'] ?? '');
@@ -622,8 +678,8 @@ class AjustesMedicoController {
 
                 case 'sedes':
                     $sedesLimpias = [];
-                    if (isset($input['sedes']) && is_array($input['sedes'])) {
-                        foreach ($input['sedes'] as $s) {
+                    if (isset($fuente['sedes']) && is_array($fuente['sedes'])) {
+                        foreach ($fuente['sedes'] as $s) {
                             if (is_array($s) && trim($s['direccion'] ?? '') !== '') {
                                 $sedesLimpias[] = [
                                     'pais'      => trim($s['pais'] ?? 'Venezuela'),
