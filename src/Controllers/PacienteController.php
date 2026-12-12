@@ -70,7 +70,7 @@ class PacienteController {
             $medicoId = isset($_GET['medico_id']) ? (int)$_GET['medico_id'] : 0;
             $search   = trim($_GET['search'] ?? '');
             $orden    = trim($_GET['orden'] ?? 'apellido_asc');
-            $limitRaw = $_GET['limit'] ?? '25';
+            $limitRaw = $_GET['limit'] ?? 'todos';
             $page     = max(1, (int)($_GET['page'] ?? 1));
 
             if ($medicoId <= 0) {
