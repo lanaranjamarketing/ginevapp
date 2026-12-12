@@ -61,7 +61,24 @@ class PacienteController {
     }
 
     /**
-     * GET /api/pacientes?medico_id=X&search=&orden=apellido_asc&limit=25&page=1
+     * Obtiene todos los IDs posibles de un médico (user_id e id interno en gm_usuarios_extendidos)
+     */
+    private static function resolverIdsMedico(PDO $pdo, int $medicoId): array {
+        $ids = [$medicoId];
+        try {
+            $stmt = $pdo->prepare("SELECT id, user_id FROM gm_usuarios_extendidos WHERE user_id = :m1 OR id = :m2 LIMIT 2");
+            $stmt->execute([':m1' => $medicoId, ':m2' => $medicoId]);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                if (!empty($row['id'])) $ids[] = (int)$row['id'];
+                if (!empty($row['user_id'])) $ids[] = (int)$row['user_id'];
+            }
+        } catch (Exception $e) {
+        }
+        return array_values(array_unique(array_filter($ids, fn($v) => $v > 0)));
+    }
+
+    /**
+     * GET /api/pacientes?medico_id=X&search=&orden=apellido_asc&limit=todos&page=1
      * Devuelve pacientes vinculados al médico (por citas, historias médicas o registrados directamente por el médico)
      */
     public static function listarPacientes() {
@@ -81,39 +98,84 @@ class PacienteController {
 
             self::asegurarTablaMeta($pdo);
 
+            $idsMedico = self::resolverIdsMedico($pdo, $medicoId);
+            $inCitas = [];
+            $inHist  = [];
+            $inMeta  = [];
+            $inUlt   = [];
+            $inProx  = [];
+            $params  = [];
+
+            foreach ($idsMedico as $idx => $mid) {
+                $inCitas[] = ":mc_$idx";
+                $params[":mc_$idx"] = $mid;
+
+                $inHist[] = ":mh_$idx";
+                $params[":mh_$idx"] = $mid;
+
+                $inMeta[] = ":mm_$idx";
+                $params[":mm_$idx"] = $mid;
+
+                $inUlt[] = ":mu_$idx";
+                $params[":mu_$idx"] = $mid;
+
+                $inProx[] = ":mp_$idx";
+                $params[":mp_$idx"] = $mid;
+            }
+
+            $sqlInCitas = implode(',', $inCitas);
+            $sqlInHist  = implode(',', $inHist);
+            $sqlInMeta  = implode(',', $inMeta);
+            $sqlInUlt   = implode(',', $inUlt);
+            $sqlInProx  = implode(',', $inProx);
+
             $tieneSegNombre   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_nombre');
             $tieneSegApellido = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'segundo_apellido');
             $tieneCreadoPor   = self::columnaExiste($pdo, 'gm_usuarios_extendidos', 'creado_por');
 
             $condicionesVinculo = [
-                "EXISTS (SELECT 1 FROM gm_citas ci WHERE ci.paciente_id = u.user_id AND ci.medico_id = :med_citas)",
-                "EXISTS (SELECT 1 FROM gm_historias_medicas hm WHERE hm.paciente_id = u.user_id AND hm.medico_id = :med_hist)",
-                "EXISTS (SELECT 1 FROM gm_medico_meta mm WHERE mm.medico_id = :med_meta AND mm.meta_key = CONCAT('paciente_vinculado_', u.user_id))"
-            ];
-
-            $params = [
-                ':med_citas' => $medicoId,
-                ':med_hist'  => $medicoId,
-                ':med_meta'  => $medicoId,
-                ':med_ult'   => $medicoId,
-                ':med_prox'  => $medicoId,
+                "EXISTS (SELECT 1 FROM gm_citas ci WHERE ci.paciente_id IN (u.user_id, u.id) AND ci.medico_id IN ($sqlInCitas))",
+                "EXISTS (SELECT 1 FROM gm_historias_medicas hm WHERE hm.paciente_id IN (u.user_id, u.id) AND hm.medico_id IN ($sqlInHist))",
+                "EXISTS (SELECT 1 FROM gm_medico_meta mm WHERE mm.medico_id IN ($sqlInMeta) AND mm.meta_key IN (CONCAT('paciente_vinculado_', u.user_id), CONCAT('paciente_vinculado_', u.id)))"
             ];
 
             if ($tieneCreadoPor) {
-                $condicionesVinculo[] = "u.creado_por = :med_creador";
-                $params[':med_creador'] = $medicoId;
+                $inCre = [];
+                foreach ($idsMedico as $idx => $mid) {
+                    $inCre[] = ":mcr_$idx";
+                    $params[":mcr_$idx"] = $mid;
+                }
+                $condicionesVinculo[] = "u.creado_por IN (" . implode(',', $inCre) . ")";
             }
 
             $whereParts = ["(" . implode(" OR ", $condicionesVinculo) . ")"];
 
             if ($search !== '') {
-                $whereParts[] = "(u.nombre LIKE :q1 OR u.apellido LIKE :q2 OR u.cedula LIKE :q3 OR u.whatsapp LIKE :q4 OR u.email LIKE :q5)";
+                $digitos = preg_replace('/[^0-9]/', '', $search);
                 $like = '%' . $search . '%';
+                $condBusqueda = [
+                    "u.nombre LIKE :q1",
+                    "u.apellido LIKE :q2",
+                    "CONCAT_WS(' ', u.nombre, u.apellido) LIKE :q3",
+                    "u.cedula LIKE :q4",
+                    "CONCAT(COALESCE(u.tipo_identificacion, 'V'), '-', u.cedula) LIKE :q5",
+                    "u.whatsapp LIKE :q6",
+                    "u.email LIKE :q7"
+                ];
                 $params[':q1'] = $like;
                 $params[':q2'] = $like;
                 $params[':q3'] = $like;
                 $params[':q4'] = $like;
                 $params[':q5'] = $like;
+                $params[':q6'] = $like;
+                $params[':q7'] = $like;
+
+                if ($digitos !== '') {
+                    $condBusqueda[] = "u.cedula LIKE :q_dig";
+                    $params[':q_dig'] = '%' . $digitos . '%';
+                }
+
+                $whereParts[] = "(" . implode(" OR ", $condBusqueda) . ")";
             }
 
             $whereSql = implode(" AND ", $whereParts);
@@ -138,7 +200,8 @@ class PacienteController {
             $selSegApe = $tieneSegApellido ? "u.segundo_apellido," : "'' AS segundo_apellido,";
 
             $sqlBase = "SELECT DISTINCT
-                            u.user_id,
+                            u.id,
+                            COALESCE(NULLIF(u.user_id, 0), u.id) AS user_id,
                             u.tipo_identificacion,
                             u.cedula,
                             u.nombre,
@@ -152,13 +215,13 @@ class PacienteController {
                             u.sexo,
                             (SELECT MAX(c.fecha_cita)
                              FROM gm_citas c
-                             WHERE c.paciente_id = u.user_id
-                               AND c.medico_id = :med_ult
+                             WHERE c.paciente_id IN (u.user_id, u.id)
+                               AND c.medico_id IN ($sqlInUlt)
                                AND (c.fecha_cita < CURDATE() OR LOWER(COALESCE(c.estado_cita, '')) IN ('completada', 'completado'))) AS ultima_cita,
                             (SELECT MIN(c.fecha_cita)
                              FROM gm_citas c
-                             WHERE c.paciente_id = u.user_id
-                               AND c.medico_id = :med_prox
+                             WHERE c.paciente_id IN (u.user_id, u.id)
+                               AND c.medico_id IN ($sqlInProx)
                                AND c.fecha_cita >= CURDATE()
                                AND LOWER(COALESCE(c.estado_cita, '')) NOT IN ('cancelada', 'cancelled', 'completada', 'completado')) AS proxima_cita
                         FROM gm_usuarios_extendidos u
@@ -242,12 +305,13 @@ class PacienteController {
             $sexo     = trim($input['sexo'] ?? 'Femenino');
 
             // Verificar si ya existe por cédula
-            $stmtCheck = $pdo->prepare("SELECT user_id FROM gm_usuarios_extendidos WHERE cedula = :cedula LIMIT 1");
+            $stmtCheck = $pdo->prepare("SELECT id, user_id FROM gm_usuarios_extendidos WHERE cedula = :cedula LIMIT 1");
             $stmtCheck->execute([':cedula' => $cedula]);
             $existente = $stmtCheck->fetch(PDO::FETCH_ASSOC);
 
             if ($existente) {
-                $userId = (int)$existente['user_id'];
+                $userId = (int)($existente['user_id'] ?: $existente['id']);
+                $rowId  = (int)$existente['id'];
                 $sets = [
                     "tipo_identificacion = :tipo_id",
                     "nombre = :nombre",
@@ -268,7 +332,7 @@ class PacienteController {
                     ':edad2'     => $edad,
                     ':fecha_nac' => $fechaNac,
                     ':sexo'      => $sexo,
-                    ':uid'       => $userId,
+                    ':rid'       => $rowId,
                 ];
 
                 if ($tieneSegNombre) {
@@ -284,7 +348,7 @@ class PacienteController {
                     $paramsUpd[':med_id'] = $medicoId;
                 }
 
-                $sqlUpd = "UPDATE gm_usuarios_extendidos SET " . implode(', ', $sets) . " WHERE user_id = :uid";
+                $sqlUpd = "UPDATE gm_usuarios_extendidos SET " . implode(', ', $sets) . " WHERE id = :rid";
                 $pdo->prepare($sqlUpd)->execute($paramsUpd);
 
                 self::vincularPacienteConMedico($pdo, $medicoId, $userId);
