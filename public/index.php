@@ -263,9 +263,9 @@ if ($uri === '/' || $uri === '/api') {
             "POST /api/master/ubicaciones/precargar-venezuela",
             "POST /api/master/ajustes-operativos",
             "POST /api/master/identidad/icono",
-            "GET /api/master/finanzas/citas",
-            "GET /api/master/finanzas/pagos",
-            "POST /api/master/finanzas/pagos"
+            "GET /api/master/cobranza-pacientes",
+            "POST /api/master/cobranza-pacientes/registrar-pago",
+            "POST /api/master/cobranza-pacientes/validar-pago"
         ]
     ], JSON_UNESCAPED_UNICODE);
 
@@ -655,14 +655,14 @@ if ($uri === '/' || $uri === '/api') {
 } elseif ($uri === '/api/master/identidad/icono' && $method === 'POST') {
     MasterAdminController::subirIconoPlataforma();
 
-} elseif ($uri === '/api/master/finanzas/citas' && $method === 'GET') {
-    MasterAdminController::listarCitasFinanzas($input);
+} elseif (($uri === '/api/master/cobranza-pacientes' || $uri === '/api/master/finanzas/citas' || $uri === '/api/master/finanzas/pagos') && $method === 'GET') {
+    MasterAdminController::listarCobranzaPacientes();
 
-} elseif ($uri === '/api/master/finanzas/pagos' && $method === 'GET') {
-    MasterAdminController::listarPagosMaster($input);
+} elseif (($uri === '/api/master/cobranza-pacientes/registrar-pago' || $uri === '/api/master/finanzas/pagos') && $method === 'POST') {
+    MasterAdminController::registrarPagoPaciente($input);
 
-} elseif ($uri === '/api/master/finanzas/pagos' && $method === 'POST') {
-    MasterAdminController::registrarPagoCitaMaster($input);
+} elseif ($uri === '/api/master/cobranza-pacientes/validar-pago' && $method === 'POST') {
+    MasterAdminController::validarPagoPaciente($input);
 
 } else {
     http_response_code(404);
