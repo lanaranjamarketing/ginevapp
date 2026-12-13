@@ -587,7 +587,6 @@ class MasterAdminController
             $items[] = $row;
         }
 
-        // Valores por defecto para IA si aún no existen en BD
         if (!isset($mapa['gemini_api_key_configurada'])) {
             $envGem = trim((string)(getenv('GEMINI_API_KEY') ?: ''));
             $mapa['gemini_api_key_configurada'] = $envGem !== '';
@@ -694,7 +693,6 @@ class MasterAdminController
 
         $actualizados = 0;
 
-        // 1. Claves secretas: solo se actualizan si vienen nuevas y NO enmascaradas
         $secretas = [
             'gemini_api_key' => 'API Key de Google Gemini para refinamiento y redacción clínica',
             'groq_api_key'   => 'API Key de Groq para transcripción de voz médica (Whisper)',
@@ -703,7 +701,6 @@ class MasterAdminController
         foreach ($secretas as $clave => $desc) {
             if (array_key_exists($clave, $input)) {
                 $val = trim((string)$input[$clave]);
-                // Si el usuario dejó el placeholder enmascarado o vacío, no sobrescribir
                 if ($val !== '' && strpos($val, '••••') === false && strpos($val, '***') === false) {
                     $stmt->execute([
                         ':clave'       => $clave,
@@ -722,7 +719,6 @@ class MasterAdminController
             }
         }
 
-        // 2. Parámetros no secretos de IA
         $parametros = [
             'gemini_modelo'          => 'Modelo activo de Google Gemini (ej. gemini-2.5-flash)',
             'groq_modelo'            => 'Modelo activo de transcripción Groq (ej. whisper-large-v3-turbo)',
@@ -740,7 +736,6 @@ class MasterAdminController
             }
         }
 
-        // Leer estado final para devolver enmascarado al frontend
         $stmtGet = $pdo->query("SELECT clave, valor FROM gm_configuracion WHERE clave IN ('gemini_api_key', 'groq_api_key')");
         $keysBd = ['gemini_api_key' => '', 'groq_api_key' => ''];
         while ($r = $stmtGet->fetch(PDO::FETCH_ASSOC)) {
@@ -786,7 +781,6 @@ class MasterAdminController
 
         $resultados = [];
 
-        // Probar Google Gemini
         if ($geminiKey === '') {
             $resultados['gemini'] = ['ok' => false, 'detalle' => 'Clave no configurada'];
         } else {
@@ -818,7 +812,6 @@ class MasterAdminController
             }
         }
 
-        // Probar Groq
         if ($groqKey === '') {
             $resultados['groq'] = ['ok' => false, 'detalle' => 'Clave no configurada'];
         } else {
@@ -1710,5 +1703,445 @@ class MasterAdminController
             'icono_url'            => $iconoUrl,
             'plataforma_icono_url' => $iconoUrl,
         ], JSON_UNESCAPED_UNICODE);
+    }
+
+    // =========================================================================
+    // 6. CAJA CENTRAL Y COBRANZA DE PACIENTES (ACREDITADO AL MÉDICO TRATANTE)
+    // =========================================================================
+    public static function listarCobranzaPacientes(): void
+    {
+        $pdo = Database::conectar();
+        self::validarMasterAdmin($pdo);
+        self::asegurarEstructura($pdo);
+
+        $medicoFiltro = (int)($_GET['medico_id'] ?? 0);
+        $busqueda     = trim((string)($_GET['q'] ?? ''));
+
+        $tasaBcv = 1.0;
+        $chkTasa = $pdo->query("SHOW TABLES LIKE 'gm_tasa_bcv'");
+        if ($chkTasa && $chkTasa->fetch()) {
+            $valTasa = (float)$pdo->query("SELECT tasa_usd FROM gm_tasa_bcv ORDER BY id DESC LIMIT 1")->fetchColumn();
+            if ($valTasa > 0) {
+                $tasaBcv = $valTasa;
+            }
+        }
+
+        $cuentas = [];
+        $pagosPorVerificar = [];
+
+        $chkCxc = $pdo->query("SHOW TABLES LIKE 'gm_cuentas_por_cobrar'");
+        if ($chkCxc && $chkCxc->fetch()) {
+            $whereCxc = ["c.saldo_usd > 0.009"];
+            $paramsCxc = [];
+
+            if ($medicoFiltro > 0) {
+                $whereCxc[] = "c.medico_id = :mid";
+                $paramsCxc[':mid'] = $medicoFiltro;
+            }
+            if ($busqueda !== '') {
+                $whereCxc[] = "(pac.nombre LIKE :q OR pac.apellido LIKE :q OR pac.cedula LIKE :q OR med.nombre LIKE :q OR med.apellido LIKE :q OR c.descripcion LIKE :q)";
+                $paramsCxc[':q'] = '%' . $busqueda . '%';
+            }
+
+            $sqlCxc = "
+                SELECT
+                    c.*,
+                    CONCAT(COALESCE(pac.nombre, ''), ' ', COALESCE(pac.apellido, '')) AS paciente_nombre,
+                    COALESCE(pac.cedula, '') AS paciente_cedula,
+                    CONCAT('Dr(a). ', COALESCE(med.nombre, ''), ' ', COALESCE(med.apellido, '')) AS medico_nombre
+                FROM gm_cuentas_por_cobrar c
+                LEFT JOIN gm_usuarios_extendidos pac ON pac.user_id = c.paciente_id OR pac.id = c.paciente_id
+                LEFT JOIN gm_usuarios_extendidos med ON med.user_id = c.medico_id OR med.id = c.medico_id
+                WHERE " . implode(' AND ', $whereCxc) . "
+                ORDER BY c.id DESC
+                LIMIT 300
+            ";
+            $stmtCxc = $pdo->prepare($sqlCxc);
+            $stmtCxc->execute($paramsCxc);
+            $cuentas = $stmtCxc->fetchAll(PDO::FETCH_ASSOC);
+
+            $chkCuotas = $pdo->query("SHOW TABLES LIKE 'gm_cuentas_por_cobrar_cuotas'");
+            if ($chkCuotas && $chkCuotas->fetch()) {
+                $stmtProx = $pdo->prepare("
+                    SELECT id, numero_cuota, monto_cuota_usd, saldo_cuota_usd, fecha_vencimiento, estatus
+                    FROM gm_cuentas_por_cobrar_cuotas
+                    WHERE cuenta_id = :cid AND saldo_cuota_usd > 0.009
+                    ORDER BY numero_cuota ASC
+                    LIMIT 1
+                ");
+                foreach ($cuentas as &$cta) {
+                    $stmtProx->execute([':cid' => (int)$cta['id']]);
+                    $prox = $stmtProx->fetch(PDO::FETCH_ASSOC);
+                    if ($prox) {
+                        $cta['proxima_cuota_pendiente'] = $prox;
+                    }
+                }
+                unset($cta);
+            }
+        }
+
+        $chkPagos = $pdo->query("SHOW TABLES LIKE 'gm_pagos_cuotas'");
+        if ($chkPagos && $chkPagos->fetch()) {
+            $wherePagos = ["p.estatus = 'por_verificar'"];
+            $paramsPagos = [];
+            if ($medicoFiltro > 0) {
+                $wherePagos[] = "p.medico_id = :mid";
+                $paramsPagos[':mid'] = $medicoFiltro;
+            }
+            $sqlPagos = "
+                SELECT
+                    p.*,
+                    CONCAT(COALESCE(pac.nombre, ''), ' ', COALESCE(pac.apellido, '')) AS paciente_nombre,
+                    CONCAT('Dr(a). ', COALESCE(med.nombre, ''), ' ', COALESCE(med.apellido, '')) AS medico_nombre
+                FROM gm_pagos_cuotas p
+                LEFT JOIN gm_usuarios_extendidos pac ON pac.user_id = p.paciente_id OR pac.id = p.paciente_id
+                LEFT JOIN gm_usuarios_extendidos med ON med.user_id = p.medico_id OR med.id = p.medico_id
+                WHERE " . implode(' AND ', $wherePagos) . "
+                ORDER BY p.id DESC
+                LIMIT 200
+            ";
+            $stmtPagos = $pdo->prepare($sqlPagos);
+            $stmtPagos->execute($paramsPagos);
+            $pagosPorVerificar = $stmtPagos->fetchAll(PDO::FETCH_ASSOC);
+        }
+
+        $consultasPendientes = [];
+        $chkCitas = $pdo->query("SHOW TABLES LIKE 'gm_citas'");
+        if ($chkCitas && $chkCitas->fetch()) {
+            $colsCitas = [];
+            $qCols = $pdo->query("SHOW COLUMNS FROM `gm_citas`");
+            while ($col = $qCols->fetch(PDO::FETCH_ASSOC)) {
+                $colsCitas[$col['Field']] = true;
+            }
+
+            $whereCitas = [
+                "LOWER(COALESCE(ct.estado_cita, '')) NOT IN ('cancelada', 'cancelled')",
+                "COALESCE(ct.total_usd, 0) > 0",
+            ];
+            if (isset($colsCitas['es_financiado'])) {
+                $whereCitas[] = "COALESCE(ct.es_financiado, 0) = 0";
+            }
+            if (isset($colsCitas['estatus_pago'])) {
+                $whereCitas[] = "LOWER(COALESCE(ct.estatus_pago, 'pendiente')) NOT IN ('pagado', 'pagada')";
+            }
+
+            $paramsCitas = [];
+            if ($medicoFiltro > 0) {
+                $whereCitas[] = "ct.medico_id = :mid";
+                $paramsCitas[':mid'] = $medicoFiltro;
+            }
+            if ($busqueda !== '') {
+                $whereCitas[] = "(pac.nombre LIKE :q OR pac.apellido LIKE :q OR pac.cedula LIKE :q OR med.nombre LIKE :q OR med.apellido LIKE :q OR ct.procedimiento LIKE :q)";
+                $paramsCitas[':q'] = '%' . $busqueda . '%';
+            }
+
+            $sqlCitas = "
+                SELECT
+                    ct.*,
+                    CONCAT(COALESCE(pac.nombre, ''), ' ', COALESCE(pac.apellido, '')) AS paciente_nombre,
+                    COALESCE(pac.cedula, '') AS paciente_cedula,
+                    CONCAT('Dr(a). ', COALESCE(med.nombre, ''), ' ', COALESCE(med.apellido, '')) AS medico_nombre
+                FROM gm_citas ct
+                LEFT JOIN gm_usuarios_extendidos pac ON pac.user_id = ct.paciente_id OR pac.id = ct.paciente_id
+                LEFT JOIN gm_usuarios_extendidos med ON med.user_id = ct.medico_id OR med.id = ct.medico_id
+                WHERE " . implode(' AND ', $whereCitas) . "
+                ORDER BY ct.fecha_cita DESC, ct.id DESC
+                LIMIT 300
+            ";
+            $stmtCitas = $pdo->prepare($sqlCitas);
+            $stmtCitas->execute($paramsCitas);
+            $consultasPendientes = $stmtCitas->fetchAll(PDO::FETCH_ASSOC);
+        }
+
+        echo json_encode([
+            'status'               => 'success',
+            'tasa_bcv'             => $tasaBcv,
+            'cuentas_por_cobrar'   => $cuentas,
+            'consultas_pendientes' => $consultasPendientes,
+            'pagos_por_verificar'  => $pagosPorVerificar,
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    public static function registrarPagoPaciente(array $input): void
+    {
+        $pdo = Database::conectar();
+        if (empty($input)) {
+            $raw = json_decode(file_get_contents('php://input'), true);
+            $input = is_array($raw) ? $raw : $_POST;
+        }
+        self::validarMasterAdmin($pdo, $input);
+
+        $tipoOp     = trim((string)($input['tipo_operacion'] ?? 'pago_consulta'));
+        $medicoId   = (int)($input['medico_id'] ?? 0);
+        $pacienteId = (int)($input['paciente_id'] ?? 0);
+        $cuentaId   = (int)($input['cuenta_id'] ?? $input['id'] ?? 0);
+        $citaId     = (int)($input['cita_id'] ?? 0);
+        $montoUsd   = round((float)($input['monto_usd'] ?? 0), 2);
+        $tasaBcv    = (float)($input['tasa_bcv'] ?? 0);
+        $metodoPago = trim((string)($input['metodo_pago'] ?? 'Efectivo USD'));
+        $referencia = trim((string)($input['referencia'] ?? ''));
+        $concepto   = trim((string)($input['concepto'] ?? 'Pago registrado desde Caja Master'));
+
+        if ($tasaBcv <= 0) {
+            $chkTasa = $pdo->query("SHOW TABLES LIKE 'gm_tasa_bcv'");
+            if ($chkTasa && $chkTasa->fetch()) {
+                $tasaBcv = (float)$pdo->query("SELECT tasa_usd FROM gm_tasa_bcv ORDER BY id DESC LIMIT 1")->fetchColumn();
+            }
+            if ($tasaBcv <= 0) {
+                $tasaBcv = 1.0;
+            }
+        }
+        $montoBs = isset($input['monto_bs']) && (float)$input['monto_bs'] > 0
+            ? round((float)$input['monto_bs'], 2)
+            : round($montoUsd * $tasaBcv, 2);
+
+        if ($medicoId <= 0 || $montoUsd <= 0) {
+            http_response_code(400);
+            echo json_encode([
+                'status'  => 'error',
+                'mensaje' => 'Se requiere medico_id y un monto mayor a cero.',
+            ], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        // Caso A: Abono a Cuenta por Cobrar de paciente (delega al controlador de CxC si existe o actualiza directo)
+        if ($tipoOp === 'abono_cxc' && $cuentaId > 0) {
+            if (class_exists(__NAMESPACE__ . '\\CuentasPorCobrarController') && method_exists(CuentasPorCobrarController::class, 'registrarAbono')) {
+                $payloadCxc = array_merge($input, [
+                    'cuenta_id'   => $cuentaId,
+                    'id'          => $cuentaId,
+                    'medico_id'   => $medicoId,
+                    'paciente_id' => $pacienteId,
+                    'monto_usd'   => $montoUsd,
+                    'monto_bs'    => $montoBs,
+                    'tasa_bcv'    => $tasaBcv,
+                    'metodo_pago' => $metodoPago,
+                    'referencia'  => $referencia,
+                    'concepto'    => $concepto,
+                ]);
+                CuentasPorCobrarController::registrarAbono($payloadCxc);
+                return;
+            }
+
+            $pdo->beginTransaction();
+            try {
+                $stmtC = $pdo->prepare("SELECT * FROM gm_cuentas_por_cobrar WHERE id = :id FOR UPDATE");
+                $stmtC->execute([':id' => $cuentaId]);
+                $cta = $stmtC->fetch(PDO::FETCH_ASSOC);
+                if (!$cta) {
+                    $pdo->rollBack();
+                    http_response_code(404);
+                    echo json_encode(['status' => 'error', 'mensaje' => 'Cuenta por cobrar no encontrada.'], JSON_UNESCAPED_UNICODE);
+                    return;
+                }
+
+                $nuevoHaber = round((float)$cta['haber_usd'] + $montoUsd, 2);
+                $nuevoSaldo = max(0.0, round((float)$cta['debe_usd'] - $nuevoHaber, 2));
+                $nuevoEst   = $nuevoSaldo <= 0.009 ? 'pagada' : 'parcial';
+
+                $pdo->prepare("
+                    UPDATE gm_cuentas_por_cobrar
+                    SET haber_usd = :haber, saldo_usd = :saldo, estatus = :est
+                    WHERE id = :id
+                ")->execute([
+                    ':haber' => $nuevoHaber,
+                    ':saldo' => $nuevoSaldo,
+                    ':est'   => $nuevoEst,
+                    ':id'    => $cuentaId,
+                ]);
+
+                $chkCuotas = $pdo->query("SHOW TABLES LIKE 'gm_cuentas_por_cobrar_cuotas'");
+                if ($chkCuotas && $chkCuotas->fetch()) {
+                    $rem = $montoUsd;
+                    $stmtListQ = $pdo->prepare("
+                        SELECT * FROM gm_cuentas_por_cobrar_cuotas
+                        WHERE cuenta_id = :cid AND saldo_cuota_usd > 0.009
+                        ORDER BY numero_cuota ASC
+                    ");
+                    $stmtListQ->execute([':cid' => $cuentaId]);
+                    while ($rem > 0.009 && ($qRow = $stmtListQ->fetch(PDO::FETCH_ASSOC))) {
+                        $sCuota = (float)$qRow['saldo_cuota_usd'];
+                        $abonoQ = min($rem, $sCuota);
+                        $rem    = round($rem - $abonoQ, 2);
+                        $sFinal = max(0.0, round($sCuota - $abonoQ, 2));
+                        $pFinal = round((float)$qRow['pagado_cuota_usd'] + $abonoQ, 2);
+                        $estQ   = $sFinal <= 0.009 ? 'pagada' : 'parcial';
+
+                        $pdo->prepare("
+                            UPDATE gm_cuentas_por_cobrar_cuotas
+                            SET pagado_cuota_usd = :pag, saldo_cuota_usd = :sal, estatus = :est
+                            WHERE id = :qid
+                        ")->execute([
+                            ':pag' => $pFinal,
+                            ':sal' => $sFinal,
+                            ':est' => $estQ,
+                            ':qid' => (int)$qRow['id'],
+                        ]);
+                    }
+                }
+
+                self::insertarIngresoLibroDiarioMedico($pdo, [
+                    'medico_id'   => $medicoId,
+                    'paciente_id' => $pacienteId > 0 ? $pacienteId : (int)($cta['paciente_id'] ?? 0),
+                    'cita_id'     => (int)($cta['cita_id'] ?? $citaId),
+                    'concepto'    => $concepto,
+                    'metodo_pago' => $metodoPago,
+                    'referencia'  => $referencia,
+                    'monto_usd'   => $montoUsd,
+                    'monto_bs'    => $montoBs,
+                    'tasa_bcv'    => $tasaBcv,
+                ]);
+
+                $pdo->commit();
+                echo json_encode([
+                    'status'  => 'success',
+                    'mensaje' => 'Abono registrado y reflejado en el Libro Diario del médico.',
+                ], JSON_UNESCAPED_UNICODE);
+                return;
+            } catch (\Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                http_response_code(500);
+                echo json_encode(['status' => 'error', 'mensaje' => 'Error al procesar abono: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+                return;
+            }
+        }
+
+        // Caso B: Pago de Consulta de Contado -> asienta en Libro Diario (gm_finanzas) del médico y marca cita pagada
+        $pdo->beginTransaction();
+        try {
+            self::insertarIngresoLibroDiarioMedico($pdo, [
+                'medico_id'   => $medicoId,
+                'paciente_id' => $pacienteId,
+                'cita_id'     => $citaId,
+                'concepto'    => $concepto,
+                'metodo_pago' => $metodoPago,
+                'referencia'  => $referencia,
+                'monto_usd'   => $montoUsd,
+                'monto_bs'    => $montoBs,
+                'tasa_bcv'    => $tasaBcv,
+            ]);
+
+            if ($citaId > 0) {
+                $chkCols = $pdo->query("SHOW COLUMNS FROM `gm_citas` LIKE 'estatus_pago'");
+                if ($chkCols && $chkCols->fetch()) {
+                    $pdo->prepare("UPDATE gm_citas SET estatus_pago = 'pagado' WHERE id = :cid")
+                        ->execute([':cid' => $citaId]);
+                }
+            }
+
+            $pdo->commit();
+            echo json_encode([
+                'status'  => 'success',
+                'mensaje' => 'Pago de consulta registrado y acreditado directamente al médico.',
+            ], JSON_UNESCAPED_UNICODE);
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            http_response_code(500);
+            echo json_encode(['status' => 'error', 'mensaje' => 'Error al registrar pago: ' . $e->getMessage()], JSON_UNESCAPED_UNICODE);
+        }
+    }
+
+    public static function validarPagoPaciente(array $input): void
+    {
+        $pdo = Database::conectar();
+        if (empty($input)) {
+            $raw = json_decode(file_get_contents('php://input'), true);
+            $input = is_array($raw) ? $raw : $_POST;
+        }
+        self::validarMasterAdmin($pdo, $input);
+
+        if (class_exists(__NAMESPACE__ . '\\CuentasPorCobrarController') && method_exists(CuentasPorCobrarController::class, 'validarPago')) {
+            CuentasPorCobrarController::validarPago($input);
+            return;
+        }
+
+        $pagoId = (int)($input['pago_id'] ?? $input['id'] ?? 0);
+        $accion = trim((string)($input['accion'] ?? 'aprobar'));
+        if ($pagoId <= 0) {
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'mensaje' => 'ID de pago inválido.'], JSON_UNESCAPED_UNICODE);
+            return;
+        }
+
+        $nuevoEstatus = $accion === 'rechazar' ? 'rechazado' : 'aprobado';
+        $pdo->prepare("UPDATE gm_pagos_cuotas SET estatus = :est WHERE id = :id")
+            ->execute([':est' => $nuevoEstatus, ':id' => $pagoId]);
+
+        echo json_encode([
+            'status'  => 'success',
+            'mensaje' => "Reporte de pago marcado como '$nuevoEstatus'.",
+        ], JSON_UNESCAPED_UNICODE);
+    }
+
+    private static function insertarIngresoLibroDiarioMedico(PDO $pdo, array $mov): void
+    {
+        $chkFin = $pdo->query("SHOW TABLES LIKE 'gm_finanzas'");
+        if (!$chkFin || !$chkFin->fetch()) {
+            return;
+        }
+
+        $cols = [];
+        $qCols = $pdo->query("SHOW COLUMNS FROM `gm_finanzas`");
+        while ($c = $qCols->fetch(PDO::FETCH_ASSOC)) {
+            $cols[$c['Field']] = true;
+        }
+
+        $campos = ['medico_id', 'concepto', 'debe', 'haber'];
+        $vals   = [':medico_id', ':concepto', ':debe', '0'];
+        $params = [
+            ':medico_id' => (int)$mov['medico_id'],
+            ':concepto'  => (string)$mov['concepto'],
+            ':debe'      => (float)$mov['monto_usd'],
+        ];
+
+        if (isset($cols['paciente_id']) && (int)$mov['paciente_id'] > 0) {
+            $campos[] = 'paciente_id';
+            $vals[]   = ':paciente_id';
+            $params[':paciente_id'] = (int)$mov['paciente_id'];
+        }
+        if (isset($cols['cita_id']) && (int)$mov['cita_id'] > 0) {
+            $campos[] = 'cita_id';
+            $vals[]   = ':cita_id';
+            $params[':cita_id'] = (int)$mov['cita_id'];
+        }
+        if (isset($cols['tipo'])) {
+            $campos[] = 'tipo';
+            $vals[]   = "'ingreso'";
+        }
+        if (isset($cols['metodo_pago'])) {
+            $campos[] = 'metodo_pago';
+            $vals[]   = ':metodo_pago';
+            $params[':metodo_pago'] = (string)$mov['metodo_pago'];
+        }
+        if (isset($cols['referencia'])) {
+            $campos[] = 'referencia';
+            $vals[]   = ':referencia';
+            $params[':referencia'] = (string)$mov['referencia'];
+        }
+        if (isset($cols['debe_bs'])) {
+            $campos[] = 'debe_bs';
+            $vals[]   = ':debe_bs';
+            $params[':debe_bs'] = (float)$mov['monto_bs'];
+        }
+        if (isset($cols['haber_bs'])) {
+            $campos[] = 'haber_bs';
+            $vals[]   = '0';
+        }
+        if (isset($cols['tasa_bcv'])) {
+            $campos[] = 'tasa_bcv';
+            $vals[]   = ':tasa_bcv';
+            $params[':tasa_bcv'] = (float)$mov['tasa_bcv'];
+        }
+        if (isset($cols['fecha'])) {
+            $campos[] = 'fecha';
+            $vals[]   = 'CURDATE()';
+        }
+
+        $sql = "INSERT INTO gm_finanzas (" . implode(', ', $campos) . ") VALUES (" . implode(', ', $vals) . ")";
+        $pdo->prepare($sql)->execute($params);
     }
 }
