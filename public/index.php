@@ -262,7 +262,10 @@ if ($uri === '/' || $uri === '/api') {
             "DELETE /api/master/ubicaciones",
             "POST /api/master/ubicaciones/precargar-venezuela",
             "POST /api/master/ajustes-operativos",
-            "POST /api/master/identidad/icono"
+            "POST /api/master/identidad/icono",
+            "GET /api/master/finanzas/citas",
+            "GET /api/master/finanzas/pagos",
+            "POST /api/master/finanzas/pagos"
         ]
     ], JSON_UNESCAPED_UNICODE);
 
@@ -651,6 +654,15 @@ if ($uri === '/' || $uri === '/api') {
 
 } elseif ($uri === '/api/master/identidad/icono' && $method === 'POST') {
     MasterAdminController::subirIconoPlataforma();
+
+} elseif ($uri === '/api/master/finanzas/citas' && $method === 'GET') {
+    MasterAdminController::listarCitasFinanzas($input);
+
+} elseif ($uri === '/api/master/finanzas/pagos' && $method === 'GET') {
+    MasterAdminController::listarPagosMaster($input);
+
+} elseif ($uri === '/api/master/finanzas/pagos' && $method === 'POST') {
+    MasterAdminController::registrarPagoCitaMaster($input);
 
 } else {
     http_response_code(404);
