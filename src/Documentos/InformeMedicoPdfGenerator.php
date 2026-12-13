@@ -520,7 +520,7 @@ class InformeMedicoPdfGenerator {
 
     <div class="section-title">Examen Físico Segmentario</div>
     <div class="content-box">
-        <strong>Examen Mamario:</strong> ' . nl2br($esc(!empty($historia['examen_mamario']) ? $historia['examen_mamario'] : 'Sin alteraciones aparentes')) . '<br>
+        <strong>Examen Físico:</strong> ' . nl2br($esc(!empty($historia['examen_mamario']) ? $historia['examen_mamario'] : 'Sin alteraciones aparentes')) . '<br>
         <strong>Examen Pélvico:</strong> ' . nl2br($esc(!empty($historia['examen_pelvico']) ? $historia['examen_pelvico'] : 'Sin alteraciones aparentes')) . '
     </div>
 
